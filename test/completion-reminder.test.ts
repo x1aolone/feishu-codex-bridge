@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildCompletionReminderContent,
   formatCompletionElapsed,
@@ -36,6 +36,14 @@ function config(mode?: 'manual' | 'long' | 'failures' | 'always'): AppConfig {
   };
 }
 
+beforeEach(() => {
+  vi.spyOn(Math, 'random').mockReturnValue(0);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 describe('completion reminder post', () => {
   it('uses a native structured at node and a clean success summary', () => {
     const content = JSON.parse(
@@ -45,11 +53,14 @@ describe('completion reminder post', () => {
         elapsedMs: 4 * 60_000 + 12_000,
         summary: '  检查\n登录失败原因  ',
         cardUpdated: true,
+        successFooter: '说「沉淀一下」。',
       }),
     );
-    const [headline] = content.zh_cn.content;
+    const [headline, blank, footer] = content.zh_cn.content;
     expect(headline[0]).toEqual({ tag: 'at', user_id: 'ou_requester' });
     expect(headline[1].text).toBe(' ✅「检查 登录失败原因」搞定了，花了我 4 分 12 秒。喏，结果在上面。');
+    expect(blank).toEqual([{ tag: 'text', text: '\u00a0' }]);
+    expect(footer).toEqual([{ tag: 'text', text: '说「沉淀一下」。' }]);
     expect(JSON.stringify(content)).not.toContain('@ou_requester');
   });
 

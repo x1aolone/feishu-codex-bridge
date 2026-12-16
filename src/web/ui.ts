@@ -621,6 +621,11 @@ export const UI_HTML = `<!doctype html>
   .drawer.open { right: 0; }
   .drawer-mask.open { display: block; }
   .drawer h3 { margin: 0 0 4px; font-size: 16px; }
+  .drawer .project-editor { display: grid; gap: 8px; margin-top: 8px; }
+  .drawer .project-editor input, .drawer .project-editor select {
+    width: 100%; min-width: 0; box-sizing: border-box; padding: 8px;
+    color: inherit; background: var(--bg-2); border: 1px solid var(--border-2); border-radius: 6px;
+  }
   .opt-row { display: flex; gap: 8px; margin: 6px 0 2px; flex-wrap: wrap; }
   .compact-input {
     width: 84px; border: 1px solid var(--border-2); border-radius: 8px; padding: 7px 9px;
@@ -813,7 +818,8 @@ ${UI_PURE_JS}
   var updateCheckedAt = 0;   // 上次检查时间戳；拿到结果超 30min、软失败超 ~2min 才随重渲自动复查
   var updateChecking = false;// in-flight 闸：npm view 可能数秒~20s，期间 5s 重渲不叠发第二个请求
   var updateInFlight = false; // 「升级并重启」in-flight：禁用按钮防重复点击（并发触发会绕过服务端更新锁的窄窗），并驱动轮询结果
-  var drawerProject = null;  // 抽屉里打开的项目名
+  var drawerProject = null;  // 抽屉里打开的机器人和项目标识
+  var drawerEditing = false; // 编辑时保留表单，避免状态轮询重建控件
   var diagBotId = null;      // diag 属于哪个 bot（防串台）
   var bkDetailId = null;     // 后端 Agent 详情视图当前展开的后端 id（null=列表）
 
@@ -2147,8 +2153,9 @@ ${UI_PURE_JS}
     cols.appendChild(right);
     root.appendChild(cols);
 
-    // 抽屉若在该 bot 打开过，恢复（轮询不刷没）。
-    if (drawerProject) renderDrawer(drawerProject);
+    // 同一机器人下刷新状态，编辑中的抽屉由保存或取消结束。
+    if (drawerProject && drawerProject.botId !== b.appId) closeDrawer();
+    if (drawerProject && !drawerEditing) renderDrawer();
   }
 
   // 飞书 applink「打开机器人」：在飞书客户端里直接拉起与该 bot 的私聊（同开发者后台
@@ -2356,7 +2363,7 @@ ${UI_PURE_JS}
       item.appendChild(el('div', 'path', '📂 ' + p.cwd));
       var ops = el('div', 'statline');
       var btn = el('button', 'btn primary', '⚙️ 设置');
-      btn.onclick = function () { openDrawer(p.name); };
+      btn.onclick = function () { openDrawer(p); };
       ops.appendChild(btn);
       item.appendChild(ops);
       box.appendChild(item);
@@ -2364,38 +2371,205 @@ ${UI_PURE_JS}
   }
 
   // ── 项目详情抽屉 ────────────────────────────────────────────────────────────
-  function openDrawer(name) {
-    drawerProject = name;
-    renderDrawer(name);
+  function openDrawer(project) {
+    drawerProject = { botId: currentBotId(), chatId: project.chatId, name: project.name };
+    drawerEditing = false;
+    renderDrawer();
     $('drawer').classList.add('open');
     $('drawerMask').classList.add('open');
   }
   function closeDrawer() {
     drawerProject = null;
+    drawerEditing = false;
     var d = $('drawer'); if (d) d.classList.remove('open');
     var m = $('drawerMask'); if (m) m.classList.remove('open');
   }
 
-  function findProject(name) {
-    var b = botOf(currentBotId());
+  function findDrawerProject() {
+    if (!drawerProject) return null;
+    var b = botOf(drawerProject.botId);
     var list = (b && b.projects) || [];
-    for (var i = 0; i < list.length; i++) if (list[i].name === name) return list[i];
-    return null;
+    return list.find(function (p) {
+      return drawerProject.chatId ? p.chatId === drawerProject.chatId : p.name === drawerProject.name;
+    }) || null;
   }
 
-  // 写操作统一入口：200 ✅；501 = 只读预览；其余把服务端中文 message 弹出来。
-  function postWrite(path, body) {
-    var botId = currentBotId();
-    fetch(path + '?bot=' + encodeURIComponent(botId), {
+  function projectPath(p, action) {
+    return '/api/project/' + encodeURIComponent(p.name) + '/' + action +
+      (p.chatId ? '?chatId=' + encodeURIComponent(p.chatId) : '');
+  }
+
+  function withBot(path) {
+    return path + (path.indexOf('?') >= 0 ? '&' : '?') + 'bot=' + encodeURIComponent(currentBotId());
+  }
+
+  // 写操作统一入口；失败时保留表单，显示服务端返回的原因。
+  function postWrite(path, body, onSaved) {
+    return fetch(withBot(path), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body || {}),
     }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
       .then(function (resp) {
-        if (resp.status === 501) toast('⏳ ' + (resp.body.message || '写操作需要 Feishu Bridge 在跑（当前为只读预览）'));
-        else if (resp.status === 200) { toast('✅ 已保存'); loadState(); }
-        else toast('❌ ' + (resp.body.message || ('HTTP ' + resp.status)));
+        if (resp.status === 200) {
+          if (onSaved) onSaved();
+          toast('✅ 已保存');
+          loadState();
+          return true;
+        }
+        var prefix = resp.status === 501 ? '⏳ ' : '❌ ';
+        toast(prefix + (resp.body.message || ('HTTP ' + resp.status)));
+        return false;
       })
-      .catch(function () { toast('❌ 请求失败'); });
+      .catch(function () { toast('❌ 请求失败'); return false; });
+  }
+
+  function openProjectEditor(action) {
+    drawerEditing = action;
+    renderDrawer();
+  }
+
+  function closeProjectEditor() {
+    drawerEditing = false;
+    renderDrawer();
+  }
+
+  function projectEditorForm(section, p, action, submitLabel, body) {
+    var form = el('form', 'project-editor');
+    var controls = el('div', 'opt-row');
+    var save = el('button', 'btn primary', submitLabel);
+    save.type = 'submit';
+    var cancel = el('button', 'btn', '取消');
+    cancel.type = 'button';
+    cancel.onclick = closeProjectEditor;
+    controls.appendChild(save);
+    controls.appendChild(cancel);
+    form.onsubmit = function (event) {
+      event.preventDefault();
+      if (save.disabled) return;
+      var data = body();
+      if (!data) return;
+      save.disabled = true;
+      postWrite(projectPath(p, action), data, function () {
+        if (!form.isConnected) return;
+        if (action === 'rename' && drawerProject && !drawerProject.chatId) drawerProject.name = data.name;
+        drawerEditing = false;
+      }).then(function () { save.disabled = false; });
+    };
+    section.appendChild(form);
+    return { form: form, controls: controls, save: save, cancel: cancel };
+  }
+
+  function readProjectOptions(p, action) {
+    return fetch(withBot(projectPath(p, action))).then(function (response) {
+      return response.json().then(function (data) {
+        if (!response.ok) throw new Error(data.message || '加载失败');
+        return data;
+      });
+    });
+  }
+
+  function projectSelect(label, options) {
+    var select = el('select');
+    select.setAttribute('aria-label', label);
+    options.forEach(function (item) {
+      var option = el('option', null, item.label);
+      option.value = item.value;
+      select.appendChild(option);
+    });
+    return select;
+  }
+
+  function renderProjectModels(section, p) {
+    var editor = projectEditorForm(section, p, 'model-default', '保存默认模型', function () {
+      return { model: model.value, effort: effort && !effort.disabled ? effort.value : undefined };
+    });
+    var model, effort;
+    var status = el('div', 'note', '正在读取后端模型…');
+    editor.form.appendChild(status);
+    editor.form.appendChild(editor.controls);
+    editor.save.disabled = true;
+    readProjectOptions(p, 'models').then(function (models) {
+      if (!editor.form.isConnected) return;
+      if (!models.length) { status.textContent = '当前后端没有可选模型。'; return; }
+      var selected = models.find(function (m) { return m.id === p.defaultModel; });
+      var current = selected || models.find(function (m) { return m.isDefault; }) || models[0];
+      if (models.length === 1 && !current.supportedEfforts.length) {
+        status.textContent = '当前后端只有模型 ' + current.displayName + '，无需设置默认。';
+        return;
+      }
+      status.remove();
+      model = projectSelect('默认模型', models.map(function (m) { return { label: m.displayName, value: m.id }; }));
+      effort = projectSelect('推理强度', []);
+      model.value = current.id;
+      editor.form.insertBefore(model, editor.controls);
+      editor.form.insertBefore(effort, editor.controls);
+      var labels = { none:'无', minimal:'极简', low:'低', medium:'中', high:'高', xhigh:'极高', max:'最高', ultra:'超强' };
+      function syncEffort(preferred) {
+        var row = models.find(function (m) { return m.id === model.value; });
+        var values = row.supportedEfforts;
+        var options = projectSelect('推理强度', values.map(function (value) {
+          return { label: '推理强度：' + (labels[value] || value), value: value };
+        }));
+        effort.replaceWith(options);
+        effort = options;
+        effort.hidden = effort.disabled = !values.length;
+        if (values.length) effort.value = values.includes(preferred) ? preferred : row.defaultEffort;
+      }
+      model.onchange = function () { syncEffort(); };
+      syncEffort(selected && p.defaultEffort);
+      editor.save.disabled = false;
+    }).catch(function (err) { status.textContent = err.message; });
+  }
+
+  function renderProjectAllowlist(section, p) {
+    var users = p.allowedUsers || [];
+    section.appendChild(el('div', 'note', users.length ? '已允许 ' + users.length + ' 人。管理员始终可用。' : '名单为空，所有群成员都可用。'));
+    var editor = projectEditorForm(section, p, 'allowlist', '添加成员', function () {
+      var id = manual.value.trim() || member.value;
+      if (!id) { toast('请选择群成员或填写 open_id'); return null; }
+      return { openId: id, allowed: true };
+    });
+    var member = projectSelect('选择群成员', [{ label: '正在读取群成员…', value: '' }]);
+    var manual = el('input');
+    manual.type = 'text';
+    manual.placeholder = '或填写 open_id（ou_…）';
+    manual.setAttribute('aria-label', '手动填写 open_id');
+    editor.form.appendChild(member);
+    editor.form.appendChild(manual);
+    editor.form.appendChild(editor.controls);
+    var list = el('div', 'project-editor');
+    section.insertBefore(list, editor.form);
+    function showMembers(members) {
+      if (!editor.form.isConnected) return;
+      list.replaceChildren();
+      var names = new Map(members.map(function (m) { return [m.openId, m.name]; }));
+      users.forEach(function (id) {
+        var row = el('div', 'opt-row');
+        var display = el('span', 'note', names.get(id) || id);
+        display.title = id;
+        row.appendChild(display);
+        var remove = el('button', 'btn', '移除');
+        remove.type = 'button';
+        remove.onclick = function () {
+          remove.disabled = true;
+          postWrite(projectPath(p, 'allowlist'), { openId: id, allowed: false }, function () {
+            if (editor.form.isConnected) drawerEditing = false;
+          }).then(function () { remove.disabled = false; });
+        };
+        row.appendChild(remove);
+        list.appendChild(row);
+      });
+      var choices = members.filter(function (m) { return !users.includes(m.openId); });
+      var dropdown = projectSelect('选择群成员', [{
+        label: choices.length ? '从群成员选择' : '未找到可选成员，可手动输入',
+        value: '',
+      }].concat(choices.map(function (m) { return { label: m.name, value: m.openId }; })));
+      member.replaceWith(dropdown);
+      member = dropdown;
+      member.disabled = !choices.length;
+    }
+    showMembers([]);
+    readProjectOptions(p, 'members').then(showMembers).catch(function (err) { toast('⚠️ 群成员读取失败，可手动输入 open_id。' + err.message); });
   }
 
   function optButtons(opts, current, onPick) {
@@ -2408,8 +2582,8 @@ ${UI_PURE_JS}
     return row;
   }
 
-  function renderDrawer(name) {
-    var p = findProject(name);
+  function renderDrawer() {
+    var p = findDrawerProject();
     var d = $('drawer');
     d.textContent = '';
     if (!p) { d.appendChild(el('div', 'empty', '项目不存在或已删除')); return; }
@@ -2419,6 +2593,24 @@ ${UI_PURE_JS}
     d.appendChild(close);
     d.appendChild(el('h3', null, '⚙️ 项目设置 · ' + p.name));
     d.appendChild(el('div', 'note', kindLabel(p.kind) + ' · 📂 ' + p.cwd));
+    if (drawerEditing === 'rename') {
+      var rename = projectEditorForm(d, p, 'rename', '保存项目名', function () {
+        return { name: nameInput.value.trim() };
+      });
+      var nameInput = el('input');
+      nameInput.type = 'text';
+      nameInput.required = true;
+      nameInput.value = p.name;
+      nameInput.setAttribute('aria-label', '新项目名');
+      rename.form.appendChild(nameInput);
+      rename.form.appendChild(el('div', 'note', '改名后仍使用原来的群、工作目录和话题。'));
+      rename.form.appendChild(rename.controls);
+      nameInput.focus();
+    } else {
+      var renameButton = el('button', 'btn', '✏️ 修改项目名');
+      renameButton.onclick = function () { openProjectEditor('rename'); };
+      d.appendChild(renameButton);
+    }
     d.appendChild(el('hr', 'hr'));
 
     // 🔐 权限
@@ -2431,12 +2623,17 @@ ${UI_PURE_JS}
     ];
     d.appendChild(el('div', 'note', '👑 管理员档'));
     d.appendChild(optButtons(tiers, p.mode, function (v) {
-      postWrite('/api/project/' + encodeURIComponent(p.name) + '/permission', { mode: v, guestMode: p.guestMode, network: p.network });
+      postWrite(projectPath(p, 'permission'), { mode: v });
     }));
     d.appendChild(el('div', 'note', '👥 普通用户档'));
     d.appendChild(optButtons(tiers, p.guestMode, function (v) {
-      postWrite('/api/project/' + encodeURIComponent(p.name) + '/permission', { mode: p.mode, guestMode: v, network: p.network });
+      postWrite(projectPath(p, 'permission'), { guestMode: v });
     }));
+    d.appendChild(el('div', 'note', '🌐 联网（用于项目内只读 / 读写档）'));
+    d.appendChild(optButtons([{ label: '开', value: 'on' }, { label: '关', value: 'off' }],
+      p.network ? 'on' : 'off', function (v) { postWrite(projectPath(p, 'permission'), { network: v === 'on' }); }
+    ));
+    d.appendChild(el('div', 'note', '权限变更会结束正在执行的本项目任务，使新权限生效。'));
     d.appendChild(el('hr', 'hr'));
 
     // 🧠 后端（只读：创建时选定，运行时固定，不支持切换 —— 改后端需删项目重建）
@@ -2454,7 +2651,7 @@ ${UI_PURE_JS}
     d.appendChild(optButtons(
       [{ label: '开', value: 'on' }, { label: '关', value: 'off' }],
       p.noMention ? 'on' : 'off',
-      function (v) { postWrite('/api/project/' + encodeURIComponent(p.name) + '/no-mention', { on: v === 'on' }); }
+      function (v) { postWrite(projectPath(p, 'no-mention'), { on: v === 'on' }); }
     ));
     d.appendChild(el('div', 'note', p.kind === 'single'
       ? '开启后：本群所有消息(不用 @)都交给机器人处理。'
@@ -2466,16 +2663,36 @@ ${UI_PURE_JS}
     d.appendChild(optButtons(
       [{ label: '开', value: 'on' }, { label: '关', value: 'off' }],
       p.autoCompact ? 'on' : 'off',
-      function (v) { postWrite('/api/project/' + encodeURIComponent(p.name) + '/auto-compact', { on: v === 'on' }); }
+      function (v) { postWrite(projectPath(p, 'auto-compact'), { on: v === 'on' }); }
     ));
     d.appendChild(el('div', 'note', '开启后：上下文接近上限时 Codex 自动总结早前对话、释放空间（默认开）。'));
+    d.appendChild(el('hr', 'hr'));
+
+    d.appendChild(el('div', null, '🤖 默认模型 / 推理强度'));
+    d.appendChild(el('div', 'note', (p.defaultModel || '后端默认（未设）') + (p.defaultEffort ? ' · 强度 ' + p.defaultEffort : '') + ' · 新话题生效'));
+    if (drawerEditing === 'model-default') renderProjectModels(d, p);
+    else {
+      var modelButton = el('button', 'btn', '设置默认模型');
+      modelButton.onclick = function () { openProjectEditor('model-default'); };
+      d.appendChild(modelButton);
+    }
+    d.appendChild(el('hr', 'hr'));
+
+    d.appendChild(el('div', null, '🛡 响应白名单'));
+    if (drawerEditing === 'allowlist') renderProjectAllowlist(d, p);
+    else {
+      d.appendChild(el('div', 'note', p.allowedUsersCount ? '已允许 ' + p.allowedUsersCount + ' 人。' : '名单为空，所有群成员都可用。'));
+      var allowButton = el('button', 'btn', '管理白名单');
+      allowButton.onclick = function () { openProjectEditor('allowlist'); };
+      d.appendChild(allowButton);
+    }
     d.appendChild(el('hr', 'hr'));
 
     // 🧵 话题
     d.appendChild(el('div', null, '🧵 话题 · 共 ' + p.sessionCount + ' 个'));
     var topicBox = el('div', 'note', '加载中…');
     d.appendChild(topicBox);
-    fetch('/api/project/' + encodeURIComponent(p.name) + '/sessions?bot=' + encodeURIComponent(currentBotId()))
+    fetch(withBot(projectPath(p, 'sessions')))
       .then(function (r) { return r.json(); })
       .then(function (j) {
         topicBox.textContent = '';

@@ -43,6 +43,7 @@ function stubService(): AdminService {
           network: false,
           backend: 'codex-appserver',
           allowedUsersCount: 0,
+          allowedUsers: [],
           sessionCount: 3,
           createdAt: 1,
         },
@@ -63,6 +64,11 @@ function stubService(): AdminService {
     async setAutoCompact() {
       throw new NotWiredYetError('🗜️ 自动压缩开关');
     },
+    async listProjectModels() { return []; },
+    async listProjectMembers() { return []; },
+    async setModelDefault() { throw new NotWiredYetError('设置默认模型'); },
+    async setAllowedUser() { throw new NotWiredYetError('修改响应白名单'); },
+    async renameProject() { throw new NotWiredYetError('修改项目名'); },
     async setCompletionReminder() {
       throw new NotWiredYetError('🔔 完成提醒');
     },

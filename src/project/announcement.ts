@@ -109,7 +109,7 @@ export async function setAnnouncement(channel: LarkChannel, project: Project): P
     log.fail('project', err, { phase: 'announcement-pin' });
   }
   // Persist the real branch only; never store a placeholder.
-  await updateProject(project.name, { branch: branch ?? undefined });
+  await updateProject({ chatId: project.chatId }, { branch: branch ?? undefined });
 }
 
 /**
@@ -125,7 +125,7 @@ export async function refreshBranch(channel: LarkChannel, project: Project): Pro
   // stored branch stale so the next message/run retries (no false "current").
   try {
     await writeAnnouncement(channel, project.chatId, buildAnnouncementLine(project, branch));
-    await updateProject(project.name, { branch: branch ?? undefined });
+    await updateProject({ chatId: project.chatId }, { branch: branch ?? undefined });
   } catch (err) {
     log.fail('project', err, { phase: 'announcement-patch' });
   }

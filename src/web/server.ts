@@ -14,6 +14,7 @@ import {
 import { bridgeVersion } from '../core/version';
 import { NotWiredYetError, type AdminService } from '../admin/service';
 import { AdminWriteError } from '../admin/ops';
+import type { ReasoningEffort } from '../agent/types';
 import { UI_HTML } from './ui';
 import { GSAP_MIN_JS_BASE64 } from './vendor-gsap';
 import { LOGO_PNG_BASE64 } from './vendor-logo';
@@ -494,24 +495,35 @@ export function createWebServer(opts: WebServerOptions): WebServer {
       return;
     }
 
-    // GET /api/project/:name/sessions —— 🧵 话题钻取
-    const sessionsMatch = /^\/api\/project\/([^/]+)\/sessions$/.exec(pathName);
-    if (req.method === 'GET' && sessionsMatch) {
+    // 项目设置的只读数据按需加载，项目名变更后仍可按群 ID 定位。
+    const projectReadMatch = /^\/api\/project\/([^/]+)\/(sessions|models|members)$/.exec(pathName);
+    if (req.method === 'GET' && projectReadMatch) {
       const botId = url.searchParams.get('bot') ?? (await defaultBotId());
       if (!botId) {
         sendJson(res, 404, { error: 'no_bot', message: '没有已注册的机器人' });
         return;
       }
-      const sessions = await opts.service.listSessions(botId, decodeURIComponent(sessionsMatch[1]!));
-      sendJson(res, 200, { sessions });
+      const chatId = url.searchParams.get('chatId');
+      const project = chatId ? { chatId } : decodeURIComponent(projectReadMatch[1]!);
+      const action = projectReadMatch[2];
+      if (action === 'sessions') {
+        sendJson(res, 200, { sessions: await opts.service.listSessions(botId, project) });
+        return;
+      }
+      const data = action === 'models'
+        ? await opts.service.listProjectModels(botId, project)
+        : await opts.service.listProjectMembers(botId, project);
+      if (!data) sendJson(res, 404, { error: 'project_not_found', message: '项目不存在，请刷新项目列表。' });
+      else sendJson(res, 200, data);
       return;
     }
 
     // POST 写操作 —— daemon 进程内为真实写入（共享 admin/ops.ts，与 DM 卡片同
     // 源）；只读预览进程映射 501（NotWiredYetError），校验拒绝映射 409。
-    const writeMatch = /^\/api\/project\/([^/]+)\/(backend|permission|no-mention|auto-compact)$/.exec(pathName);
+    const writeMatch = /^\/api\/project\/([^/]+)\/(backend|permission|no-mention|auto-compact|model-default|allowlist|rename)$/.exec(pathName);
     if (req.method === 'POST' && writeMatch) {
-      const project = decodeURIComponent(writeMatch[1]!);
+      const chatId = url.searchParams.get('chatId');
+      const project = chatId ? { chatId } : decodeURIComponent(writeMatch[1]!);
       const action = writeMatch[2]!;
       const botId = url.searchParams.get('bot') ?? (await defaultBotId());
       if (!botId) {
@@ -536,8 +548,21 @@ export function createWebServer(opts: WebServerOptions): WebServer {
           });
         } else if (action === 'no-mention') {
           await opts.service.setNoMention(botId, project, body.on === true);
-        } else {
+        } else if (action === 'auto-compact') {
           await opts.service.setAutoCompact(botId, project, body.on === true);
+        } else if (action === 'model-default') {
+          await opts.service.setModelDefault(
+            botId, project, typeof body.model === 'string' ? body.model : '',
+            typeof body.effort === 'string' ? body.effort as ReasoningEffort : undefined,
+          );
+        } else if (action === 'allowlist') {
+          if (typeof body.openId !== 'string' || typeof body.allowed !== 'boolean') {
+            sendJson(res, 400, { error: 'bad_body', message: '请选择要添加或移除的群成员。' });
+            return;
+          }
+          await opts.service.setAllowedUser(botId, project, body.openId, body.allowed);
+        } else {
+          await opts.service.renameProject(botId, project, typeof body.name === 'string' ? body.name : '');
         }
         sendJson(res, 200, { ok: true });
       } catch (err) {

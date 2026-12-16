@@ -6,7 +6,7 @@ import type { PermissionMode, ReasoningEffort } from '../agent/types';
 
 /** A project = a Feishu group bound to a fixed working directory. */
 export interface Project {
-  /** unique project name (also the group name) */
+  /** 同一机器人下唯一的项目显示名。 */
   name: string;
   /** the bound Feishu group chat_id (oc_xxx) */
   chatId: string;
@@ -177,7 +177,26 @@ export async function getProjectByChatId(chatId: string): Promise<Project | unde
 }
 
 export async function getProjectByName(name: string): Promise<Project | undefined> {
-  return (await read()).find((p) => p.name === name);
+  return getProjectByRef(name);
+}
+
+export type ProjectRef = string | { chatId: string };
+
+/**
+ * 用群 ID 定位已绑定项目，也兼容原有按项目名查找的入口。
+ * @param projects 当前机器人的项目列表。
+ * @param ref 项目名或群 ID。
+ */
+export function findProjectByRef(projects: Project[], ref: ProjectRef): Project | undefined {
+  return projects.find((p) => typeof ref === 'string' ? p.name === ref : p.chatId === ref.chatId);
+}
+
+/**
+ * 读取当前机器人的项目。
+ * @param ref 项目名或群 ID。
+ */
+export async function getProjectByRef(ref: ProjectRef): Promise<Project | undefined> {
+  return findProjectByRef(await read(), ref);
 }
 
 /** Add a project. Throws if the name — or the bound chat — is already taken.
@@ -202,12 +221,12 @@ export async function addProject(p: Project): Promise<void> {
  * 对象，或一个 `(p) => patch` 函数——后者在同一临界区内基于**最新盘值**计算补丁，
  * 用于数组增量改写（如 allowedUsers append/filter）避免丢更新。 */
 export async function updateProject(
-  name: string,
+  ref: ProjectRef,
   patch: Partial<Omit<Project, 'name'>> | ((p: Project) => Partial<Omit<Project, 'name'>>),
-): Promise<void> {
+): Promise<Project | undefined> {
   return withLock(async () => {
     const projects = await read();
-    const p = projects.find((x) => x.name === name);
+    const p = findProjectByRef(projects, ref);
     if (!p) return;
     const actual = typeof patch === 'function' ? patch(p) : patch;
     const target = p as unknown as Record<string, unknown>;
@@ -215,16 +234,41 @@ export async function updateProject(
       if (v !== undefined) target[k] = v;
     }
     await write(projects);
+    return p;
   });
 }
 
-/** Remove (unbind) a project by name. Returns the removed entry, if any. */
-export async function removeProject(name: string): Promise<Project | undefined> {
+/**
+ * 在同一个临界区校验名称并保存项目名。
+ * @param ref 项目名或群 ID，已绑定项目优先用群 ID。
+ * @param newName 用户提交的新名称。
+ */
+export async function renameProject(ref: ProjectRef, newName: string): Promise<{ ok: true; project: Project } | { ok: false; reason: string }> {
+  const name = newName.trim();
+  if (!name) return { ok: false, reason: '项目名不能为空。' };
+  if (/[\r\n]/.test(name)) return { ok: false, reason: '项目名不能包含换行。' };
   return withLock(async () => {
     const projects = await read();
-    const idx = projects.findIndex((p) => p.name === name);
-    if (idx === -1) return undefined;
-    const [removed] = projects.splice(idx, 1);
+    const project = findProjectByRef(projects, ref);
+    if (!project) return { ok: false, reason: '项目不存在，请刷新项目列表。' };
+    if (project.name === name) return { ok: true, project };
+    if (projects.some((p) => p.name === name)) return { ok: false, reason: `项目名「${name}」已存在。` };
+    project.name = name;
+    await write(projects);
+    return { ok: true, project };
+  });
+}
+
+/**
+ * 移除项目绑定并返回原项目。
+ * @param ref 项目名或群 ID。
+ */
+export async function removeProject(ref: ProjectRef): Promise<Project | undefined> {
+  return withLock(async () => {
+    const projects = await read();
+    const removed = findProjectByRef(projects, ref);
+    if (!removed) return undefined;
+    projects.splice(projects.indexOf(removed), 1);
     await write(projects);
     return removed;
   });

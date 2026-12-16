@@ -44,7 +44,7 @@ describe('admin IPC · 请求/响应关联', () => {
     const caller = wirePair(
       (op) =>
         new Promise((resolve) => {
-          const key = op.kind === 'setNoMention' ? op.project : 'status';
+          const key = op.kind === 'setNoMention' && typeof op.project === 'string' ? op.project : 'status';
           resolvers.set(key, () => resolve({ echo: key }));
         }),
     );

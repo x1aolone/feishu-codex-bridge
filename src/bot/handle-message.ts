@@ -32,6 +32,7 @@ import {
   createAdminWriteExecutor,
   performBackendSwitch,
   performSetAutoCompact,
+  performSetAllowedUser,
   performSetCompletionReminder,
   performSetModelDefault,
   performSetNoMention,
@@ -129,6 +130,7 @@ import {
   buildNewProjectFormCard,
   buildPermissionCard,
   buildProjectListCard,
+  buildProjectRenameCard,
   buildProjectTopicsCard,
   buildProjectSettingsCard,
   buildReconnectCard,
@@ -186,15 +188,17 @@ import {
   defaultNoMention,
   getProjectByChatId,
   getProjectByName,
+  getProjectByRef,
   listProjects,
   removeProject,
+  renameProject,
   turnTier,
-  updateProject,
   type Project,
+  type ProjectRef,
 } from '../project/registry';
 import { createProject, joinExistingGroup } from '../project/lifecycle';
 import { refreshBranch } from '../project/announcement';
-import { leaveChat, transferOwnership } from '../project/group-ops';
+import { fetchChatMembers, leaveChat, transferOwnership } from '../project/group-ops';
 import {
   clearSessionTitleJobKey,
   getSession,
@@ -270,24 +274,12 @@ async function resolveNames(channel: LarkChannel, ids: (string | undefined)[]): 
   return out;
 }
 
-/** 拉群成员（open_id + 姓名）。该接口**不返回机器人成员**（天然排除 bot），也能拿到
- * 外部租户成员（不受通讯录可见范围限制）。失败 / 无权限返回空数组（调用方降级到手填
- * open_id）。仅取首页（page_size 100），大群配合手填。 */
-async function fetchChatMembers(channel: LarkChannel, chatId: string): Promise<{ openId: string; name: string }[]> {
-  try {
-    const r = await channel.rawClient.im.v1.chatMembers.get({
-      path: { chat_id: chatId },
-      params: { member_id_type: 'open_id', page_size: 100 },
-    });
-    const out: { openId: string; name: string }[] = [];
-    for (const it of r.data?.items ?? []) {
-      if (it.member_id) out.push({ openId: it.member_id, name: it.name || `…${it.member_id.slice(-6)}` });
-    }
-    return out;
-  } catch (err) {
-    log.info('console', 'fetch-members-fail', { chatId: chatId.slice(-6), err: String(err) });
-    return [];
-  }
+/**
+ * 从卡片读取项目标识。写入使用带群 ID 字段的新卡。
+ * @param value 飞书卡片按钮的回调值。
+ */
+function projectRefFromCard(value: Record<string, unknown>): ProjectRef {
+  return typeof value.c === 'string' && value.c ? { chatId: value.c } : typeof value.n === 'string' ? value.n : '';
 }
 
 /** 所有项目群成员的并集（去重）—— admins 加人的候选源（admins 通常是项目相关的人）。
@@ -295,7 +287,7 @@ async function fetchChatMembers(channel: LarkChannel, chatId: string): Promise<{
 async function fetchAllProjectMembers(channel: LarkChannel): Promise<{ openId: string; name: string }[]> {
   const projects = await listProjects();
   // 并发拉各项目群成员（原串行 for-await 在项目多时单次渲染放大成 O(N) 串行调用）。
-  const lists = await Promise.all(projects.filter((p) => p.chatId).map((p) => fetchChatMembers(channel, p.chatId)));
+  const lists = await Promise.all(projects.filter((p) => p.chatId).map((p) => fetchChatMembers(channel.rawClient, p.chatId)));
   const seen = new Map<string, string>();
   for (const members of lists) {
     for (const m of members) if (!seen.has(m.openId)) seen.set(m.openId, m.name);
@@ -2462,6 +2454,18 @@ export function createOrchestrator(
   const patch = (evt: CardActionEvent, c: object | (() => object | Promise<object>)): void =>
     settleUpdate(evt.messageId, c, evt.chatId);
 
+  /**
+   * 旧卡只有项目名，改名并复用旧名后无法可靠定位，提示重新打开设置。
+   * @param evt 当前卡片操作。
+   * @param value 卡片提交的项目标识。
+   */
+  function writableProjectRef(evt: CardActionEvent, value: Record<string, unknown>): ProjectRef | undefined {
+    if (typeof value.c === 'string') return projectRefFromCard(value);
+    void channel.send(evt.chatId, { markdown: '这张设置卡已过期，请重新打开项目列表。' }, { replyTo: evt.messageId })
+      .catch((err) => log.fail('console', err, { phase: 'stale-project-card' }));
+    return undefined;
+  }
+
   /** open_id→姓名 三级兜底（管理员/白名单卡展示用）：
    *  1) resolveNames：contact.batch（需 contact:user.base:readonly）；
    *  2) 项目群成员名：im:chat:readonly 已开就够，含外部成员，是 contact 没开时的主力；
@@ -3190,26 +3194,32 @@ export function createOrchestrator(
       })();
     })
     .on(DM.rmConfirm, async ({ evt, value }) => {
-      const name = typeof value.n === 'string' ? value.n : undefined;
-      if (!dmAdmin(evt.operator?.openId) || !name) return;
-      const proj = (await listProjects()).find((p) => p.name === name);
-      await patch(evt, buildRmConfirmCard(name, proj?.origin));
+      if (!dmAdmin(evt.operator?.openId)) return;
+      const ref = writableProjectRef(evt, value);
+      if (!ref) return;
+      patch(evt, async () => {
+        const project = await getProjectByRef(ref);
+        return project ? buildRmConfirmCard(project.name, project.origin, project.chatId) : renderProjectList();
+      });
     })
     .on(DM.rmCancel, ({ evt }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
       patch(evt, renderProjectList);
     })
     .on(DM.rmDo, ({ evt, value }) => {
-      const name = typeof value.n === 'string' ? value.n : undefined;
       const op = evt.operator?.openId;
-      if (!dmAdmin(op) || !name) return;
+      if (!dmAdmin(op)) return;
+      const ref = writableProjectRef(evt, value);
+      if (!ref) return;
       // all the slow work (remove + owner transfer/leave + reply) runs in the
       // settle builder so the click acks immediately. The announcement vanishes
       // with the group once the owner dissolves it, so nothing to clean up here.
       patch(evt, async () => {
-        const removed = await removeProject(name);
+        const removed = await removeProject(ref);
+        if (!removed) return renderProjectList();
+        const name = removed.name;
         let tail: string;
-        if (removed && (removed.origin ?? 'created') === 'joined') {
+        if ((removed.origin ?? 'created') === 'joined') {
           // joined group: the bot is a plain member, not the owner — it just
           // leaves (never disbands; the group is the user's). Best-effort.
           const left = removed.chatId
@@ -3226,7 +3236,7 @@ export function createOrchestrator(
             : '⚠️ 我退群失败（可能权限不足），可在群里手动把我移除。';
         } else {
           let transferred = false;
-          if (removed?.chatId && op) {
+          if (removed.chatId && op) {
             transferred = await transferOwnership(channel, removed.chatId, op)
               .then(() => true)
               .catch((err) => {
@@ -3557,7 +3567,7 @@ export function createOrchestrator(
       patch(evt, async () => {
         const project = await getProjectByChatId(evt.chatId);
         if (project) {
-          const r = await performSetNoMention({ projectName: project.name, on });
+          const r = await performSetNoMention({ projectName: { chatId: project.chatId }, on });
           log.info('console', 'group-nomention', { project: project.name, on });
           return buildGroupSettingsCard(r.ok ? r.project : { ...project, noMention: on });
         }
@@ -3572,7 +3582,7 @@ export function createOrchestrator(
         if (project) {
           // 共享层落盘 + 驱逐活跃会话（压缩上限在 thread/start 绑定，驱逐后下一条
           // 消息重绑生效——与 🔐 权限同语义）。
-          const r = await performSetAutoCompact({ projectName: project.name, on, evictLiveSessionsForChat });
+          const r = await performSetAutoCompact({ projectName: { chatId: project.chatId }, on, evictLiveSessionsForChat });
           log.info('console', 'group-autocompact', { project: project.name, on });
           return buildGroupSettingsCard(r.ok ? r.project : { ...project, autoCompact: on });
         }
@@ -3605,16 +3615,15 @@ export function createOrchestrator(
       void (async () => {
         const project = await getProjectByChatId(evt.chatId);
         if (!project) return;
-        const models = await listModels(backendFor(project.backend));
-        const m = modelId ? models.find((x) => x.id === modelId && !x.hidden) : undefined;
-        if (m) {
-          const supported = m.supportedEfforts ?? [];
-          const effort = effortRaw && supported.includes(effortRaw) ? effortRaw : supported.length ? m.defaultEffort : undefined;
-          const r = await performSetModelDefault({ projectName: project.name, model: m.id, effort });
-          if (r.ok) log.info('console', 'group-model-default', { project: project.name, model: m.id, effort });
+        const result = await performSetModelDefault({
+          projectName: { chatId: project.chatId }, model: modelId ?? '', effort: effortRaw, backendFor,
+        });
+        if (result.ok) log.info('console', 'group-model-default', { project: result.project.name, model: result.project.defaultModel, effort: result.project.defaultEffort });
+        if (!result.ok) {
+          await channel.send(evt.chatId, { markdown: `⚠️ ${result.reason}` }, { replyTo: evt.messageId });
+          return;
         }
-        const fresh = (await getProjectByChatId(evt.chatId)) ?? project;
-        await sendManagedCard(channel, evt.chatId, buildGroupSettingsCard(fresh)).catch((e) =>
+        await sendManagedCard(channel, evt.chatId, buildGroupSettingsCard(result.project)).catch((e) =>
           log.fail('console', e, { phase: 'group-model-default-result' }),
         );
       })();
@@ -3673,64 +3682,86 @@ export function createOrchestrator(
     })
     .on(DM.allowlist, ({ evt, value }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
-      const name = typeof value.n === 'string' ? value.n : '';
       patch(evt, async () => {
-        const p = await getProjectByName(name);
-        if (!p) return buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
+        const p = await getProjectByRef(projectRefFromCard(value));
+        if (!p) return renderProjectList();
         return buildAllowlistCard(p, await namesWithOperator(evt, p.allowedUsers ?? []));
       });
     })
     .on(DM.addAllowedForm, ({ evt, value }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
-      const name = typeof value.n === 'string' ? value.n : '';
-      if (!name) return;
       patch(evt, async () => {
-        const p = await getProjectByName(name);
-        const members = p?.chatId ? await fetchChatMembers(channel, p.chatId) : [];
-        return buildAddAllowedCard(name, members);
+        const p = await getProjectByRef(projectRefFromCard(value));
+        if (!p) return renderProjectList();
+        const members = p.chatId ? await fetchChatMembers(channel.rawClient, p.chatId) : [];
+        return buildAddAllowedCard(p, members);
       });
     })
     .on(DM.addAllowedSubmit, ({ evt, value, formValue }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
-      const name = typeof value.n === 'string' ? value.n : '';
+      const ref = writableProjectRef(evt, value);
+      if (!ref) return;
       const manual = String(formValue?.open_id ?? '').trim();
-      const id = manual.startsWith('ou_') ? manual : pickOpenId(formValue);
-      log.info('console', 'allow-add', { project: name, picked: id?.slice(-6) ?? null });
+      const id = manual || pickOpenId(formValue);
+      log.info('console', 'allow-add', { project: value.n, picked: id?.slice(-6) ?? null });
       void (async () => {
-        // 函数式 updater：在 registry 临界区内基于最新盘值 append 去重，避免并发丢更新。
-        if (id) await updateProject(name, (p) => ({ allowedUsers: Array.from(new Set([...(p.allowedUsers ?? []), id])) }));
-        const fresh = await getProjectByName(name); // 写后回读，卡片显示与盘上一致
-        if (!fresh) return;
-        const card = buildAllowlistCard(fresh, await namesWithOperator(evt, fresh.allowedUsers ?? []));
-        await sendManagedCard(channel, evt.chatId, card).catch((e) => log.fail('console', e, { phase: 'allow-add-result' }));
-      })();
+        const result = await performSetAllowedUser({ project: ref, openId: id ?? '', allowed: true });
+        if (!result.ok) {
+          await channel.send(evt.chatId, { markdown: `⚠️ ${result.reason}` }, { replyTo: evt.messageId });
+          return;
+        }
+        const p = result.project;
+        const card = buildAllowlistCard(p, await namesWithOperator(evt, p.allowedUsers ?? []));
+        await sendManagedCard(channel, evt.chatId, card);
+      })().catch((e) => log.fail('console', e, { phase: 'allow-add-result' }));
     })
     .on(DM.rmAllowed, ({ evt, value }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
+      const ref = writableProjectRef(evt, value);
+      if (!ref) return;
       const id = typeof value.u === 'string' ? value.u : '';
-      const name = typeof value.n === 'string' ? value.n : '';
       patch(evt, async () => {
-        await updateProject(name, (p) => ({ allowedUsers: (p.allowedUsers ?? []).filter((x) => x !== id) }));
-        const fresh = await getProjectByName(name); // 写后回读，与盘上一致
-        if (!fresh) return buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
-        return buildAllowlistCard(fresh, await namesWithOperator(evt, fresh.allowedUsers ?? []));
+        const result = await performSetAllowedUser({ project: ref, openId: id, allowed: false });
+        if (!result.ok) return renderProjectList();
+        return buildAllowlistCard(result.project, await namesWithOperator(evt, result.project.allowedUsers ?? []));
       });
     })
-    // 项目设置卡（可扩展容器）：打开 + DM 版免@开关（携带项目名 n，不能靠 evt.chatId）。
+    // 项目设置卡：按群 ID 定位操作目标，旧卡的只读入口仍可按项目名打开最新设置。
     .on(DM.projectSettings, ({ evt, value }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
-      const name = typeof value.n === 'string' ? value.n : '';
       patch(evt, async () => {
-        const p = await getProjectByName(name);
-        return p ? buildProjectSettingsCard(p, backendDisplayName(p.backend)) : buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
+        const p = await getProjectByRef(projectRefFromCard(value));
+        return p ? buildProjectSettingsCard(p, backendDisplayName(p.backend)) : renderProjectList();
       });
+    })
+    .on(DM.projectRename, ({ evt, value }) => {
+      if (!dmAdmin(evt.operator?.openId)) return;
+      patch(evt, async () => {
+        const p = await getProjectByRef(projectRefFromCard(value));
+        return p ? buildProjectRenameCard(p) : renderProjectList();
+      });
+    })
+    .on(DM.projectRenameSubmit, ({ evt, value, formValue }) => {
+      if (!dmAdmin(evt.operator?.openId)) return;
+      const ref = writableProjectRef(evt, value);
+      if (!ref) return;
+      const name = typeof formValue?.name === 'string' ? formValue.name : '';
+      void (async () => {
+        const result = await renameProject(ref, name);
+        if (result.ok) {
+          await sendManagedCard(channel, evt.chatId, buildProjectSettingsCard(result.project, backendDisplayName(result.project.backend), '✅ 项目名已保存。'));
+          return;
+        }
+        const project = await getProjectByRef(ref);
+        if (project) await sendManagedCard(channel, evt.chatId, buildProjectRenameCard(project, `⚠️ ${result.reason}`));
+        else await channel.send(evt.chatId, { markdown: `⚠️ ${result.reason}` }, { replyTo: evt.messageId });
+      })().catch((err) => log.fail('console', err, { phase: 'project-rename' }));
     })
     .on(DM.projectTopics, ({ evt, value }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
-      const name = typeof value.n === 'string' ? value.n : '';
       patch(evt, async () => {
-        const p = await getProjectByName(name);
-        if (!p) return buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
+        const p = await getProjectByRef(projectRefFromCard(value));
+        if (!p) return renderProjectList();
         const sessions = (await listSessions()).filter((s) => s.chatId === p.chatId);
         return buildProjectTopicsCard(p, sessions);
       });
@@ -3738,33 +3769,35 @@ export function createOrchestrator(
     // 写路径走管理面共享层（admin/ops.ts）——与 Web 控制台同一套校验/落盘/驱逐。
     .on(DM.setNoMentionDm, ({ evt, value }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
-      const name = typeof value.n === 'string' ? value.n : '';
+      const ref = writableProjectRef(evt, value);
+      if (!ref) return;
       const on = value.v === 'on';
       patch(evt, async () => {
-        const r = await performSetNoMention({ projectName: name, on });
+        const r = await performSetNoMention({ projectName: ref, on });
         if (!r.ok) return buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
         return buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend));
       });
     })
     .on(DM.setAutoCompactDm, ({ evt, value }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
-      const name = typeof value.n === 'string' ? value.n : '';
+      const ref = writableProjectRef(evt, value);
+      if (!ref) return;
       const on = value.v === 'on';
       patch(evt, async () => {
         // 共享层落盘 + 驱逐活跃会话（压缩上限在 thread/start 绑定，驱逐后下一条
         // 消息重绑生效——mirrors 群设置）。
-        const r = await performSetAutoCompact({ projectName: name, on, evictLiveSessionsForChat });
+        const r = await performSetAutoCompact({ projectName: ref, on, evictLiveSessionsForChat });
         if (!r.ok) return buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
-        log.info('console', 'project-autocompact', { project: name, on });
+        log.info('console', 'project-autocompact', { project: r.project.name, on });
         return buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend));
       });
     })
     // 🔐 权限：打开下拉表单子卡（管理员档 + 普通用户档 + 联网，选完提交）。
     .on(DM.permission, ({ evt, value }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
-      const name = typeof value.n === 'string' ? value.n : '';
+      const ref = projectRefFromCard(value);
       patch(evt, async () => {
-        const p = await getProjectByName(name);
+        const p = await getProjectByRef(ref);
         return p ? buildPermissionCard(p) : buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
       });
     })
@@ -3773,16 +3806,17 @@ export function createOrchestrator(
     // 一张全新的项目设置卡（旧表单卡留痕），不 patch 原卡。
     .on(DM.permissionSubmit, ({ evt, value, formValue }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
-      const name = typeof value.n === 'string' ? value.n : '';
+      const ref = writableProjectRef(evt, value);
+      if (!ref) return;
       const mode = asTier(selectValue(formValue, 'mode'));
       const guestMode = asTier(selectValue(formValue, 'guestMode'));
       const network = selectValue(formValue, 'network') === 'on';
       void (async () => {
         // 共享层（admin/ops.ts）：落盘 + 驱逐活跃会话让新档立即生效；写后回读，
         // 卡片与盘上一致——与 Web 控制台的 setPermissionMode 完全同一条路径。
-        const r = await performSetPermissionMode({ projectName: name, mode, guestMode, network, evictLiveSessionsForChat });
+        const r = await performSetPermissionMode({ projectName: ref, mode, guestMode, network, evictLiveSessionsForChat });
         if (!r.ok) return;
-        log.info('console', 'permission', { project: name, mode, guestMode, network });
+        log.info('console', 'permission', { project: r.project.name, mode, guestMode, network });
         await sendManagedCard(channel, evt.chatId, buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend))).catch((e) =>
           log.fail('console', e, { phase: 'permission-result' }),
         );
@@ -3791,9 +3825,9 @@ export function createOrchestrator(
     // 🤖 默认模型/强度：打开下拉表单子卡（按项目后端实时列模型；选完提交）。
     .on(DM.modelDefault, ({ evt, value }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
-      const name = typeof value.n === 'string' ? value.n : '';
+      const ref = projectRefFromCard(value);
       patch(evt, async () => {
-        const p = await getProjectByName(name);
+        const p = await getProjectByRef(ref);
         if (!p) return buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
         const models = await listModels(backendFor(p.backend));
         return buildModelDefaultCard(p, models, 'dm');
@@ -3804,27 +3838,18 @@ export function createOrchestrator(
     // 管新话题）。表单卡提交后 card_id 锁，故发一张全新项目设置卡（带结果提示），不 patch。
     .on(DM.modelDefaultSubmit, ({ evt, value, formValue }) => {
       if (!dmAdmin(evt.operator?.openId)) return;
-      const name = typeof value.n === 'string' ? value.n : '';
+      const ref = writableProjectRef(evt, value);
+      if (!ref) return;
       const modelId = selectValue(formValue, 'model');
       const effortRaw = asEffort(selectValue(formValue, 'effort'));
       void (async () => {
-        const p = await getProjectByName(name);
-        if (!p) return;
-        const models = await listModels(backendFor(p.backend));
-        const m = modelId ? models.find((x) => x.id === modelId && !x.hidden) : undefined;
-        let notice: string;
-        if (!m) {
-          notice = '⚠️ 所选模型无效或已下架，未保存。';
-        } else {
-          const supported = m.supportedEfforts ?? [];
-          const effort = effortRaw && supported.includes(effortRaw) ? effortRaw : supported.length ? m.defaultEffort : undefined;
-          const r = await performSetModelDefault({ projectName: name, model: m.id, effort });
-          notice = r.ok
-            ? `✅ 默认已设为「${m.displayName}」${effort ? ` · 强度 ${effort}` : ''}，新话题生效。`
-            : `⚠️ ${r.reason}`;
-          if (r.ok) log.info('console', 'project-model-default', { project: name, model: m.id, effort });
-        }
-        const fresh = (await getProjectByName(name)) ?? p;
+        const result = await performSetModelDefault({ projectName: ref, model: modelId ?? '', effort: effortRaw, backendFor });
+        const notice = result.ok
+          ? `✅ 默认模型已保存，新话题生效。`
+          : `⚠️ ${result.reason}`;
+        const fresh = result.ok ? result.project : await getProjectByRef(ref);
+        if (!fresh) return;
+        if (result.ok) log.info('console', 'project-model-default', { project: fresh.name, model: fresh.defaultModel, effort: fresh.defaultEffort });
         await sendManagedCard(
           channel,
           evt.chatId,
@@ -5411,7 +5436,7 @@ export function createOrchestrator(
     // events at-least-once and this raw-tap path bypasses the SDK's dedup, so a
     // redelivery would otherwise double-notify the binder. removeProject returns
     // undefined when the entry is already gone.
-    const removed = await removeProject(project.name);
+    const removed = await removeProject({ chatId });
     if (!removed) return;
     log.info('intake', 'bot-removed-unbind', { name: removed.name, chatId: chatId.slice(-6) });
     if (removed.addedBy) {

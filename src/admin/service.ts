@@ -1,4 +1,5 @@
 import { voiceView } from '../voice/view';
+import { Client, Domain } from '@larksuiteoapi/node-sdk';
 import type { VoiceAction, VoiceView } from '../voice/types';
 import { readFile, rm } from 'node:fs/promises';
 import { loadBots, setActiveBots, removeBot } from '../config/bots';
@@ -16,8 +17,11 @@ import {
   defaultNoMention,
   effectiveGuestMode,
   effectiveMode,
+  findProjectByRef,
   listProjectsIn,
+  type ProjectRef,
 } from '../project/registry';
+import { fetchChatMembers } from '../project/group-ops';
 import { listSessionsIn } from '../bot/session-store';
 import { loadConfig } from '../config/store';
 import { resolveAppSecret } from '../config/secret-resolver';
@@ -48,7 +52,7 @@ import {
   type InstallResult,
   type InstallProgress,
 } from '../agent';
-import type { BackendDepState, BackendProbe, PermissionMode } from '../agent/types';
+import type { BackendDepState, BackendProbe, ModelInfo, PermissionMode, ReasoningEffort } from '../agent/types';
 import { readRecentLogs } from '../core/logger';
 import { getServiceAdapter } from '../service/adapter';
 import {
@@ -101,19 +105,24 @@ export interface AdminService {
   /** 某 bot 的项目列表（含话题数等聚合字段），对齐 DM 📁 项目列表。 */
   listProjects(botId: string): Promise<AdminProject[]>;
   /** 单个项目详情；不存在返回 undefined。 */
-  getProject(botId: string, name: string): Promise<AdminProject | undefined>;
+  getProject(botId: string, ref: ProjectRef): Promise<AdminProject | undefined>;
   /** 🧠 切换项目后端（写）。与 DM dm.proj.backend.submit 同一套校验+落盘。 */
-  switchBackend(botId: string, projectName: string, backendId: string): Promise<void>;
+  switchBackend(botId: string, projectName: ProjectRef, backendId: string): Promise<void>;
   /** 🔐 设置权限档（管理员档/普通用户档/联网）（写），含驱逐活跃会话的既有语义。 */
   setPermissionMode(
     botId: string,
-    projectName: string,
-    opts: { mode: PermissionMode; guestMode?: PermissionMode; network?: boolean },
+    projectName: ProjectRef,
+    opts: { mode?: PermissionMode; guestMode?: PermissionMode; network?: boolean },
   ): Promise<void>;
   /** ✋ 免@ 开关（写）。 */
-  setNoMention(botId: string, projectName: string, on: boolean): Promise<void>;
+  setNoMention(botId: string, projectName: ProjectRef, on: boolean): Promise<void>;
   /** 🗜️ 自动压缩开关（写），含驱逐活跃会话的既有语义。 */
-  setAutoCompact(botId: string, projectName: string, on: boolean): Promise<void>;
+  setAutoCompact(botId: string, projectName: ProjectRef, on: boolean): Promise<void>;
+  listProjectModels(botId: string, project: ProjectRef): Promise<ModelInfo[] | undefined>;
+  listProjectMembers(botId: string, project: ProjectRef): Promise<{ openId: string; name: string }[] | undefined>;
+  setModelDefault(botId: string, project: ProjectRef, model: string, effort?: ReasoningEffort): Promise<void>;
+  setAllowedUser(botId: string, project: ProjectRef, openId: string, allowed: boolean): Promise<void>;
+  renameProject(botId: string, project: ProjectRef, name: string): Promise<void>;
   /** 🔔 每 bot 的普通任务结束提醒（写）；经 bot 进程落盘并热更新 LIVE cfg。 */
   setCompletionReminder(
     botId: string,
@@ -124,7 +133,7 @@ export interface AdminService {
   /** 事件订阅三态诊断（ok / missing / unpublished / unchecked，绝不抛错）。 */
   eventDiagnosis(botId: string): Promise<EventDiagnosis>;
   /** 某项目的话题（会话）列表，新→旧，对齐 DM 🧵 话题钻取。 */
-  listSessions(botId: string, projectName: string): Promise<AdminSession[]>;
+  listSessions(botId: string, projectName: ProjectRef): Promise<AdminSession[]>;
   /** 最近文件日志尾部（JSON lines 文本）。 */
   tailLogs(opts?: { maxBytes?: number }): Promise<string>;
 
@@ -301,6 +310,9 @@ export interface AdminProject {
   /** effective 后端 id（显式 backend ?? 智能默认 effectiveDefaultBackend，与运行时路由同源） */
   backend: string;
   allowedUsersCount: number;
+  allowedUsers: string[];
+  defaultModel?: string;
+  defaultEffort?: ReasoningEffort;
   /** 🧵 话题数（该群名下的会话记录数） */
   sessionCount: number;
   createdAt: number;
@@ -464,6 +476,17 @@ export interface AdminServiceDeps {
  * 不自己解析 JSON；不碰全局 currentBotDir）；写路径与实时状态由 deps 注入。
  */
 export function createAdminService(deps: AdminServiceDeps = {}): AdminService {
+  /**
+   * 读取已登记机器人名下的项目，供按需获取后端模型和飞书群成员使用。
+   * @param botId 请求指定的机器人。
+   * @param ref 项目名或群 ID。
+   */
+  async function readRegisteredProject(botId: string, ref: ProjectRef) {
+    const registry = await loadBots();
+    if (!registry.bots.some((bot) => bot.appId === botId)) return undefined;
+    return findProjectByRef(await listProjectsIn(botPaths(botId).projectsFile), ref);
+  }
+
   async function projectsWithCounts(botId: string): Promise<AdminProject[]> {
     const files = botPaths(botId);
     const projects = await listProjectsIn(files.projectsFile);
@@ -490,6 +513,9 @@ export function createAdminService(deps: AdminServiceDeps = {}): AdminService {
       network: p.network ?? false,
       backend: p.backend ?? defaultBackend,
       allowedUsersCount: p.allowedUsers?.length ?? 0,
+      allowedUsers: p.allowedUsers ?? [],
+      defaultModel: p.defaultModel,
+      defaultEffort: p.defaultEffort,
       sessionCount: p.chatId ? (countByChat.get(p.chatId) ?? 0) : 0,
       createdAt: p.createdAt,
     }));
@@ -567,18 +593,18 @@ export function createAdminService(deps: AdminServiceDeps = {}): AdminService {
       return projectsWithCounts(botId);
     },
 
-    async getProject(botId: string, name: string): Promise<AdminProject | undefined> {
-      return (await projectsWithCounts(botId)).find((x) => x.name === name);
+    async getProject(botId: string, ref: ProjectRef): Promise<AdminProject | undefined> {
+      return (await projectsWithCounts(botId)).find((p) => typeof ref === 'string' ? p.name === ref : p.chatId === ref.chatId);
     },
 
-    async switchBackend(botId: string, projectName: string, backendId: string): Promise<void> {
+    async switchBackend(botId: string, projectName: ProjectRef, backendId: string): Promise<void> {
       await executeWrite(botId, '🧠 切换后端', { kind: 'switchBackend', project: projectName, backend: backendId });
     },
 
     async setPermissionMode(
       botId: string,
-      projectName: string,
-      opts: { mode: PermissionMode; guestMode?: PermissionMode; network?: boolean },
+      projectName: ProjectRef,
+      opts: { mode?: PermissionMode; guestMode?: PermissionMode; network?: boolean },
     ): Promise<void> {
       await executeWrite(botId, '🔐 设置权限档', {
         kind: 'setPermissionMode',
@@ -589,12 +615,45 @@ export function createAdminService(deps: AdminServiceDeps = {}): AdminService {
       });
     },
 
-    async setNoMention(botId: string, projectName: string, on: boolean): Promise<void> {
+    async setNoMention(botId: string, projectName: ProjectRef, on: boolean): Promise<void> {
       await executeWrite(botId, '✋ 免@ 开关', { kind: 'setNoMention', project: projectName, on });
     },
 
-    async setAutoCompact(botId: string, projectName: string, on: boolean): Promise<void> {
+    async setAutoCompact(botId: string, projectName: ProjectRef, on: boolean): Promise<void> {
       await executeWrite(botId, '🗜️ 自动压缩开关', { kind: 'setAutoCompact', project: projectName, on });
+    },
+
+    async listProjectModels(botId, ref) {
+      const project = await readRegisteredProject(botId, ref);
+      if (!project) return undefined;
+      const id = project.backend ?? await effectiveDefaultBackend();
+      const models = await createBackend(id).listModels();
+      return models.filter((model) => !model.hidden);
+    },
+
+    async listProjectMembers(botId, ref) {
+      const project = await readRegisteredProject(botId, ref);
+      if (!project) return undefined;
+      if (!project.chatId) return [];
+      const cfg = await loadConfig(botPaths(botId).configFile);
+      if (!isComplete(cfg)) return [];
+      const app = cfg.accounts.app;
+      const appSecret = await resolveAppSecret(cfg).catch(() => undefined);
+      if (!appSecret) return [];
+      const client = new Client({ appId: app.id, appSecret, domain: app.tenant === 'lark' ? Domain.Lark : Domain.Feishu });
+      return fetchChatMembers(client, project.chatId);
+    },
+
+    async setModelDefault(botId, project, model, effort) {
+      await executeWrite(botId, '🤖 设置默认模型', { kind: 'setModelDefault', project, model, effort });
+    },
+
+    async setAllowedUser(botId, project, openId, allowed) {
+      await executeWrite(botId, '🛡 修改响应白名单', { kind: 'setAllowedUser', project, openId, allowed });
+    },
+
+    async renameProject(botId, project, name) {
+      await executeWrite(botId, '✏️ 修改项目名', { kind: 'renameProject', project, name });
     },
 
     async setCompletionReminder(
@@ -624,9 +683,9 @@ export function createAdminService(deps: AdminServiceDeps = {}): AdminService {
       }
     },
 
-    async listSessions(botId: string, projectName: string): Promise<AdminSession[]> {
+    async listSessions(botId: string, projectName: ProjectRef): Promise<AdminSession[]> {
       const files = botPaths(botId);
-      const p = (await listProjectsIn(files.projectsFile)).find((x) => x.name === projectName);
+      const p = findProjectByRef(await listProjectsIn(files.projectsFile), projectName);
       if (!p?.chatId) return [];
       const sessions = await listSessionsIn(files.sessionsFile);
       return sessions

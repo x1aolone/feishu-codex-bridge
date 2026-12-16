@@ -2,6 +2,28 @@ import type { LarkChannel } from '@larksuiteoapi/node-sdk';
 import { log } from '../core/logger';
 
 /**
+ * 读取群成员首页，供 Web 和飞书白名单选择器使用。
+ * @param client 当前机器人的飞书客户端。
+ * @param chatId 项目绑定的群 ID。
+ */
+export async function fetchChatMembers(client: Pick<LarkChannel['rawClient'], 'im'>, chatId: string): Promise<{ openId: string; name: string }[]> {
+  try {
+    const result = await client.im.v1.chatMembers.get({
+      path: { chat_id: chatId },
+      params: { member_id_type: 'open_id', page_size: 100 },
+    });
+    const members: { openId: string; name: string }[] = [];
+    for (const item of result.data?.items ?? []) {
+      if (item.member_id) members.push({ openId: item.member_id, name: item.name || `…${item.member_id.slice(-6)}` });
+    }
+    return members;
+  } catch (err) {
+    log.info('console', 'fetch-members-fail', { chatId: chatId.slice(-6), err: String(err) });
+    return [];
+  }
+}
+
+/**
  * Transfer group ownership to `toOpenId`. Because the bridge creates project
  * groups (`chat.create`), the bot is the owner and members cannot disband the
  * group themselves — transferring ownership lets the admin disband it in

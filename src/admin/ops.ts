@@ -15,9 +15,11 @@ import { saveConfig } from '../config/store';
 import {
   effectiveGuestMode,
   effectiveMode,
-  getProjectByName,
+  getProjectByRef,
+  renameProject,
   updateProject,
   type Project,
+  type ProjectRef,
 } from '../project/registry';
 
 /**
@@ -38,16 +40,19 @@ import {
 /** Web/IPC 写操作的序列化形态（supervisor → bot 子进程经 process.send 转发）。 */
 export type AdminWriteOp =
   | { kind: 'voice'; value: import('../voice/types').VoiceAction }
-  | { kind: 'switchBackend'; project: string; backend: string }
+  | { kind: 'switchBackend'; project: ProjectRef; backend: string }
   | {
       kind: 'setPermissionMode';
-      project: string;
+      project: ProjectRef;
       mode?: PermissionMode;
       guestMode?: PermissionMode;
       network?: boolean;
     }
-  | { kind: 'setNoMention'; project: string; on: boolean }
-  | { kind: 'setAutoCompact'; project: string; on: boolean }
+  | { kind: 'setNoMention'; project: ProjectRef; on: boolean }
+  | { kind: 'setAutoCompact'; project: ProjectRef; on: boolean }
+  | { kind: 'setModelDefault'; project: ProjectRef; model: string; effort?: ReasoningEffort }
+  | { kind: 'setAllowedUser'; project: ProjectRef; openId: string; allowed: boolean }
+  | { kind: 'renameProject'; project: ProjectRef; name: string }
   | {
       kind: 'setCompletionReminder';
       mode: CompletionReminderMode;
@@ -177,9 +182,20 @@ export async function probeBackends(
   );
 }
 
-/** 写后回读（卡片/响应与盘上一致）；理论上 update 后必在，缺了用合成值兜底。 */
-async function freshOr(name: string, fallback: Project): Promise<Project> {
-  return (await getProjectByName(name)) ?? fallback;
+/**
+ * 用群 ID 保持异步校验后的写入目标稳定。
+ * @param project 已查到的项目。
+ */
+function registeredRef(project: Project): ProjectRef {
+  return project.chatId ? { chatId: project.chatId } : project.name;
+}
+
+/**
+ * 项目在读取或写入时已不存在。
+ * @param ref 本次请求传入的项目标识。
+ */
+function projectNotFound(ref: ProjectRef): AdminWriteOutcome {
+  return { ok: false, reason: typeof ref === 'string' ? `项目「${ref}」不存在` : '项目不存在，请刷新项目列表。' };
 }
 
 /**
@@ -189,13 +205,13 @@ async function freshOr(name: string, fallback: Project): Promise<Project> {
  * 会话按 SessionRecord.backend 仍走原后端，新话题才用新值。
  */
 export async function performBackendSwitch(opts: {
-  projectName: string;
+  projectName: ProjectRef;
   target: string;
   /** 后端实例解析（orchestrator 的缓存版或裸 createBackend 均可） */
   backendFor: (id: string) => AgentBackend;
 }): Promise<AdminWriteOutcome> {
-  const p = await getProjectByName(opts.projectName);
-  if (!p) return { ok: false, reason: `项目「${opts.projectName}」不存在` };
+  const p = await getProjectByRef(opts.projectName);
+  if (!p) return projectNotFound(opts.projectName);
   // 后端在新建项目时选定、运行时固定，不支持切换（防御式：UI 已撤切换入口，这里挡住
   // 任何残留 IPC/HTTP 请求）。仅放行 legacy 项目（backend 未设）的一次性落地与同值 no-op。
   if (p.backend && p.backend !== opts.target) {
@@ -215,8 +231,8 @@ export async function performBackendSwitch(opts: {
     probe,
   });
   if (reason) return { ok: false, reason };
-  await updateProject(opts.projectName, { backend: opts.target });
-  return { ok: true, project: await freshOr(opts.projectName, { ...p, backend: opts.target }) };
+  const project = await updateProject(registeredRef(p), { backend: opts.target });
+  return project ? { ok: true, project } : projectNotFound(opts.projectName);
 }
 
 /**
@@ -225,7 +241,7 @@ export async function performBackendSwitch(opts: {
  * 生效（codex 沙箱在 thread/start 绑定后不可变）。mode/guestMode 缺省 = 不改。
  */
 export async function performSetPermissionMode(opts: {
-  projectName: string;
+  projectName: ProjectRef;
   mode?: PermissionMode;
   guestMode?: PermissionMode;
   network?: boolean;
@@ -236,8 +252,8 @@ export async function performSetPermissionMode(opts: {
   for (const v of [opts.mode, opts.guestMode]) {
     if (v !== undefined && !TIERS.includes(v)) return { ok: false, reason: `未知权限档「${String(v)}」` };
   }
-  const p = await getProjectByName(opts.projectName);
-  if (!p) return { ok: false, reason: `项目「${opts.projectName}」不存在` };
+  const p = await getProjectByRef(opts.projectName);
+  if (!p) return projectNotFound(opts.projectName);
   // 后端档位兼容守门：后端在创建时选定、运行时固定（不支持切换），但权限档可改。
   // 若把档改到该后端的 supportedModes 之外（某后端若只支持部分档，却改到档外），
   // 新话题会在 backend.startThread 的 fail-closed 守卫处直接抛错、整群卡死。提前在这里拦住，
@@ -257,48 +273,70 @@ export async function performSetPermissionMode(opts: {
     }
   }
   // updateProject 跳过 undefined 值 —— 与 DM 旧写法 {...(mode?{mode}:{})} 等价。
-  await updateProject(opts.projectName, { mode: opts.mode, guestMode: opts.guestMode, network: opts.network });
+  const project = await updateProject(registeredRef(p), { mode: opts.mode, guestMode: opts.guestMode, network: opts.network });
+  if (!project) return projectNotFound(opts.projectName);
   await opts.evictLiveSessionsForChat(p.chatId);
-  return { ok: true, project: await freshOr(opts.projectName, p) };
+  return { ok: true, project };
 }
 
 /** ✋ 免@ 开关（DM dm.proj.noMention / gs.noMention 与 Web setNoMention 同源）。
  * 即时生效（每条消息读盘判定），无需驱逐。 */
-export async function performSetNoMention(opts: { projectName: string; on: boolean }): Promise<AdminWriteOutcome> {
-  const p = await getProjectByName(opts.projectName);
-  if (!p) return { ok: false, reason: `项目「${opts.projectName}」不存在` };
-  await updateProject(opts.projectName, { noMention: opts.on });
-  return { ok: true, project: await freshOr(opts.projectName, { ...p, noMention: opts.on }) };
+export async function performSetNoMention(opts: { projectName: ProjectRef; on: boolean }): Promise<AdminWriteOutcome> {
+  const project = await updateProject(opts.projectName, { noMention: opts.on });
+  return project ? { ok: true, project } : projectNotFound(opts.projectName);
 }
 
 /** 🗜️ 自动压缩开关（DM dm.proj.autoCompact / gs.autoCompact 与 Web 同源）：
  * 压缩上限在 thread/start 绑定，落盘后驱逐活跃会话让下一条消息重绑生效。 */
 export async function performSetAutoCompact(opts: {
-  projectName: string;
+  projectName: ProjectRef;
   on: boolean;
   evictLiveSessionsForChat: (chatId: string) => Promise<void>;
 }): Promise<AdminWriteOutcome> {
-  const p = await getProjectByName(opts.projectName);
-  if (!p) return { ok: false, reason: `项目「${opts.projectName}」不存在` };
-  await updateProject(opts.projectName, { autoCompact: opts.on });
-  await opts.evictLiveSessionsForChat(p.chatId);
-  return { ok: true, project: await freshOr(opts.projectName, { ...p, autoCompact: opts.on }) };
+  const project = await updateProject(opts.projectName, { autoCompact: opts.on });
+  if (!project) return projectNotFound(opts.projectName);
+  await opts.evictLiveSessionsForChat(project.chatId);
+  return { ok: true, project };
 }
 
 /** 🤖 设置项目「新话题默认模型 / 推理强度」。**不驱逐活跃会话**——默认只管新会话，
- * 进行中 / 已 resume 的会话保留各自显式选择（语义上不该被默认改动打断，也免去给非
- * 管理员留 DoS 面）。model 的有效性（在该后端实时模型列表内、effort 受该模型支持）
- * 由调用方在写前对着 live listModels 校验 + 收窄；这里只确保项目存在并落盘。读取侧
- * 的最终防线在 {@link pickDefault}：盘上若仍存到坏值，apply 时会被忽略并回落后端默认。 */
+ * 进行中 / 已 resume 的会话保留各自显式选择。保存前按实时模型列表校验模型和强度。
+ * @param opts 项目标识、模型、推理强度和后端解析器。 */
 export async function performSetModelDefault(opts: {
-  projectName: string;
+  projectName: ProjectRef;
   model: string;
   effort?: ReasoningEffort;
+  backendFor: (id?: string) => AgentBackend;
 }): Promise<AdminWriteOutcome> {
-  const p = await getProjectByName(opts.projectName);
-  if (!p) return { ok: false, reason: `项目「${opts.projectName}」不存在` };
-  await updateProject(opts.projectName, { defaultModel: opts.model, defaultEffort: opts.effort });
-  return { ok: true, project: await freshOr(opts.projectName, { ...p, defaultModel: opts.model, defaultEffort: opts.effort }) };
+  const p = await getProjectByRef(opts.projectName);
+  if (!p) return projectNotFound(opts.projectName);
+  const models = await opts.backendFor(p.backend).listModels().catch(() => undefined);
+  if (!models) return { ok: false, reason: '无法读取项目后端的模型列表，请稍后再试。' };
+  const model = models.find((item) => item.id === opts.model && !item.hidden);
+  if (!model) return { ok: false, reason: '所选模型无效或已下架，未保存。' };
+  const supported = model.supportedEfforts ?? [];
+  const effort = opts.effort && supported.includes(opts.effort) ? opts.effort : supported.length ? model.defaultEffort : undefined;
+  const project = await updateProject(registeredRef(p), (current) => {
+    if (!effort) delete current.defaultEffort;
+    return { defaultModel: model.id, defaultEffort: effort };
+  });
+  return project ? { ok: true, project } : projectNotFound(opts.projectName);
+}
+
+/**
+ * 原子增删白名单成员，空名单仍表示所有人均可响应。
+ * @param opts 项目标识、用户 open_id 和是否加入白名单。
+ */
+export async function performSetAllowedUser(opts: { project: ProjectRef; openId: string; allowed: boolean }): Promise<AdminWriteOutcome> {
+  const id = opts.openId.trim();
+  if (!/^ou_[a-zA-Z0-9_-]+$/.test(id)) return { ok: false, reason: '请选择群成员或填写有效的 open_id。' };
+  const project = await updateProject(opts.project, (p) => {
+    const users = new Set(p.allowedUsers ?? []);
+    if (opts.allowed) users.add(id);
+    else users.delete(id);
+    return { allowedUsers: [...users] };
+  });
+  return project ? { ok: true, project } : projectNotFound(opts.project);
 }
 
 /**
@@ -401,6 +439,12 @@ export async function runAdminWriteOp(
         on: op.on,
         evictLiveSessionsForChat: deps.evictLiveSessionsForChat,
       });
+    case 'setModelDefault':
+      return performSetModelDefault({ projectName: op.project, model: op.model, effort: op.effort, backendFor: deps.backendFor });
+    case 'setAllowedUser':
+      return performSetAllowedUser(op);
+    case 'renameProject':
+      return renameProject(op.project, op.name);
     case 'setCompletionReminder':
       if (!deps.cfg) return { ok: false, reason: 'bot 运行配置不可用，无法即时更新完成提醒' };
       return performSetCompletionReminder({

@@ -101,6 +101,8 @@ export const DM = {
   rmAllowed: 'dm.allow.rm',
   // 项目设置容器（项目列表 / 建项目完成卡 进入），以后的项目级设置项往这里加
   projectSettings: 'dm.projectSettings',
+  projectRename: 'dm.proj.rename',
+  projectRenameSubmit: 'dm.proj.rename.submit',
   // 🧵 话题钻取：项目总览的「🧵 N 话题」按钮 → 该项目话题列表卡
   projectTopics: 'dm.projectTopics',
   setNoMentionDm: 'dm.proj.noMention',
@@ -732,7 +734,7 @@ export function buildNewProjectDoneCard(p: Project): CardObject {
     elements.push(
       actions([
         linkButton('💬 打开群聊', openChatUrl(p.chatId), 'primary'),
-        button('⚙️ 项目设置', { a: DM.projectSettings, n: p.name }),
+        button('⚙️ 项目设置', { a: DM.projectSettings, ...projectCardValue(p) }),
       ]),
     );
   return card(elements, { header: { title, template: 'green' } });
@@ -785,9 +787,9 @@ export function buildProjectListCard(
     elements.push(note(`${dir}\n${meta}`));
     const row: CardObject[] = [];
     if (p.chatId) row.push(linkButton('💬 打开群聊', openChatUrl(p.chatId)));
-    row.push(button(`🧵 ${topicCount} 话题`, { a: DM.projectTopics, n: p.name }));
-    row.push(button('⚙️ 设置', { a: DM.projectSettings, n: p.name }));
-    row.push(button('🗑 删除', { a: DM.rmConfirm, n: p.name }, 'danger'));
+    row.push(button(`🧵 ${topicCount} 话题`, { a: DM.projectTopics, ...projectCardValue(p) }));
+    row.push(button('⚙️ 设置', { a: DM.projectSettings, ...projectCardValue(p) }));
+    row.push(button('🗑 删除', { a: DM.rmConfirm, ...projectCardValue(p) }, 'danger'));
     elements.push(actions(row));
     elements.push(hr());
   }
@@ -828,7 +830,7 @@ export function buildProjectTopicsCard(
   return card(elements, { header: { title: `🧵 话题 · ${project.name}`, template: 'wathet' } });
 }
 
-export function buildRmConfirmCard(name: string, origin?: 'created' | 'joined'): CardObject {
+export function buildRmConfirmCard(name: string, origin?: 'created' | 'joined', chatId?: string): CardObject {
   const note_ =
     (origin ?? 'created') === 'joined'
       ? '仅解绑（移除注册），**不删代码目录**。确认后**我会退出该群**（群是你们的，不会解散）。'
@@ -838,7 +840,7 @@ export function buildRmConfirmCard(name: string, origin?: 'created' | 'joined'):
       md(`确定删除项目 **${name}**？`),
       note(note_),
       actions([
-        button('✅ 确认删除', { a: DM.rmDo, n: name }, 'danger'),
+        button('✅ 确认删除', { a: DM.rmDo, ...projectCardValue({ name, chatId }) }, 'danger'),
         button('取消', { a: DM.rmCancel }),
       ]),
     ],
@@ -1654,7 +1656,7 @@ export function permissionSummary(p: Pick<Project, 'mode' | 'guestMode'>): strin
  * 则所有人一致。外加联网开关。用 selectMenu(表单收值、提交时才读、不锁卡)而非即时按钮——
  * 选完点提交；提交 handler 落盘 + 驱逐活跃会话让新档立刻生效。
  */
-export function buildPermissionCard(p: Pick<Project, 'name' | 'mode' | 'guestMode' | 'network'>): CardObject {
+export function buildPermissionCard(p: ProjectCardIdentity & Pick<Project, 'mode' | 'guestMode' | 'network'>): CardObject {
   const network = p.network ?? false;
   return card(
     [
@@ -1683,10 +1685,10 @@ export function buildPermissionCard(p: Pick<Project, 'name' | 'mode' | 'guestMod
           ],
           initial: network ? 'on' : 'off',
         }),
-        actions([submitButton('✅ 保存权限', { a: DM.permissionSubmit, n: p.name }, 'primary', 'submit_perm')]),
+        actions([submitButton('✅ 保存权限', { a: DM.permissionSubmit, ...projectCardValue(p) }, 'primary', 'submit_perm')]),
       ]),
       note('保存会断开本项目正在进行的会话，让新档位立即生效。'),
-      actions([button('⬅️ 返回设置', { a: DM.projectSettings, n: p.name })]),
+      actions([button('⬅️ 返回设置', { a: DM.projectSettings, ...projectCardValue(p) })]),
     ],
     { header: { title: '🔐 权限', template: 'blue' } },
   );
@@ -1694,6 +1696,16 @@ export function buildPermissionCard(p: Pick<Project, 'name' | 'mode' | 'guestMod
 
 /** Canonical reasoning-effort ladder (low→high), to order the effort dropdown. */
 const EFFORT_ORDER: readonly ReasoningEffort[] = REASONING_EFFORTS;
+
+type ProjectCardIdentity = Pick<Project, 'name'> & Partial<Pick<Project, 'chatId'>>;
+
+/**
+ * 给设置卡操作带上群 ID，项目改名后仍能定位到原来的群。
+ * @param project 当前卡片显示的项目。
+ */
+function projectCardValue(project: ProjectCardIdentity): { n: string; c: string } {
+  return { n: project.name, c: project.chatId ?? '' };
+}
 
 /** One-line summary of a project's default model/effort, for the settings cards.
  * Sync (no model list) — shows the raw stored id (e.g. `gpt-5.5`) or「后端默认」. */
@@ -1715,7 +1727,7 @@ export function modelDefaultSummary(p: Pick<Project, 'defaultModel' | 'defaultEf
  * 调用方按项目 backend 实时拉取后传入。
  */
 export function buildModelDefaultCard(
-  p: Pick<Project, 'name' | 'defaultModel' | 'defaultEffort'>,
+  p: ProjectCardIdentity & Pick<Project, 'defaultModel' | 'defaultEffort'>,
   models: ModelInfo[],
   ctx: 'dm' | 'group',
   notice?: string,
@@ -1731,8 +1743,8 @@ export function buildModelDefaultCard(
   const canPickModel = visible.length > 1;
   const canPickEffort = unionEfforts.length > 0;
 
-  const submit = ctx === 'dm' ? { a: DM.modelDefaultSubmit, n: p.name } : { a: GS.modelDefaultSubmit };
-  const back = ctx === 'dm' ? { a: DM.projectSettings, n: p.name } : { a: GS.settings };
+  const submit = ctx === 'dm' ? { a: DM.modelDefaultSubmit, ...projectCardValue(p) } : { a: GS.modelDefaultSubmit };
+  const back = ctx === 'dm' ? { a: DM.projectSettings, ...projectCardValue(p) } : { a: GS.settings };
 
   const head: CardElement[] = [
     ...(notice ? [md(notice)] : []),
@@ -1822,7 +1834,7 @@ export interface BackendProbeRow {
  * `notice` = 卡顶提示行（如后端切换成功的「✅ 已切到 xxx · 新话题生效」）。
  */
 export function buildProjectSettingsCard(
-  project: Pick<
+  project: ProjectCardIdentity & Pick<
     Project,
     | 'name'
     | 'kind'
@@ -1847,9 +1859,10 @@ export function buildProjectSettingsCard(
     [
       ...(notice ? [md(notice)] : []),
       md(`**项目设置** · ${project.name}`),
+      actions([button('✏️ 修改项目名', { a: DM.projectRename, ...projectCardValue(project) })]),
       note(`${kindLabel(kind)}${project.cwd ? `   ·   📂 \`${project.cwd}\`` : ''}`),
       hr(),
-      actions([button('🔐 权限', { a: DM.permission, n: project.name }, 'primary')]),
+      actions([button('🔐 权限', { a: DM.permission, ...projectCardValue(project) }, 'primary')]),
       note(`当前 ${permissionSummary(project)}　·　codex 沙箱可访问的范围（管理员 / 普通用户可分设）。`),
       hr(),
       md('🧠 后端'),
@@ -1859,8 +1872,8 @@ export function buildProjectSettingsCard(
       hr(),
       md('✋ 免@（不用 @ 也回复）'),
       actions([
-        button('开', { a: DM.setNoMentionDm, v: 'on', n: project.name }, noMention ? 'primary' : 'default'),
-        button('关', { a: DM.setNoMentionDm, v: 'off', n: project.name }, noMention ? 'default' : 'primary'),
+        button('开', { a: DM.setNoMentionDm, v: 'on', ...projectCardValue(project) }, noMention ? 'primary' : 'default'),
+        button('关', { a: DM.setNoMentionDm, v: 'off', ...projectCardValue(project) }, noMention ? 'default' : 'primary'),
       ]),
       note(
         kind === 'single'
@@ -1870,16 +1883,16 @@ export function buildProjectSettingsCard(
       hr(),
       md('🗜️ 自动压缩上下文'),
       actions([
-        button('开', { a: DM.setAutoCompactDm, v: 'on', n: project.name }, autoCompact ? 'primary' : 'default'),
-        button('关', { a: DM.setAutoCompactDm, v: 'off', n: project.name }, autoCompact ? 'default' : 'primary'),
+        button('开', { a: DM.setAutoCompactDm, v: 'on', ...projectCardValue(project) }, autoCompact ? 'primary' : 'default'),
+        button('关', { a: DM.setAutoCompactDm, v: 'off', ...projectCardValue(project) }, autoCompact ? 'default' : 'primary'),
       ]),
       note('开启后：上下文接近上限时 Codex 自动总结早前对话、释放空间（默认开）。改动下一轮会话生效。'),
       hr(),
       md('🤖 默认模型 / 推理强度'),
-      actions([button('设置默认模型', { a: DM.modelDefault, n: project.name }, 'primary')]),
+      actions([button('设置默认模型', { a: DM.modelDefault, ...projectCardValue(project) }, 'primary')]),
       note(`当前 ${modelDefaultSummary(project)}　·　新话题的起始模型 / 推理强度（话题内 \`/model\` 可临时改）。`),
       hr(),
-      actions([button('🛡 响应白名单', { a: DM.allowlist, n: project.name }, 'primary')]),
+      actions([button('🛡 响应白名单', { a: DM.allowlist, ...projectCardValue(project) }, 'primary')]),
       note('设置谁能让我在本群响应 / 跑 codex（空 = 所有人）。'),
       hr(),
       actions([button('⬅️ 项目列表', { a: DM.projects })]),
@@ -1889,12 +1902,30 @@ export function buildProjectSettingsCard(
 }
 
 /**
+ * 构建项目改名表单。
+ * @param project 当前项目和群 ID。
+ * @param notice 上次提交的提示。
+ */
+export function buildProjectRenameCard(project: ProjectCardIdentity, notice?: string): CardObject {
+  const target = projectCardValue(project);
+  return card([
+    ...(notice ? [md(notice)] : []),
+    note('修改 Bridge 的项目显示名。原群、目录和话题可以继续使用。'),
+    form('project_rename', [
+      input({ name: 'name', label: '新项目名', value: project.name, required: true }),
+      actions([submitButton('✅ 保存项目名', { a: DM.projectRenameSubmit, ...target }, 'primary', 'submit_rename')]),
+    ]),
+    actions([button('⬅️ 返回设置', { a: DM.projectSettings, ...target })]),
+  ], { header: { title: '✏️ 修改项目名', template: 'blue' } });
+}
+
+/**
  * 项目响应白名单卡（DM「⚙️ 项目设置 → 🛡 响应白名单」）。结构同 {@link buildAdminsCard}：
  * 纯按钮 + 加人走表单卡 {@link buildAddAllowedCard}。空名单 = 所有人可用；admin/owner
  * 恒豁免，不受此名单限制。
  */
 export function buildAllowlistCard(
-  project: Pick<Project, 'name' | 'allowedUsers'>,
+  project: ProjectCardIdentity & Pick<Project, 'allowedUsers'>,
   names: Map<string, string>,
 ): CardObject {
   const list = project.allowedUsers ?? [];
@@ -1904,15 +1935,15 @@ export function buildAllowlistCard(
   } else {
     for (const id of list) {
       elements.push(
-        actions([md(memberName(names, id)), button('🗑 移除', { a: DM.rmAllowed, u: id, n: project.name }, 'danger')]),
+        actions([md(memberName(names, id)), button('🗑 移除', { a: DM.rmAllowed, u: id, ...projectCardValue(project) }, 'danger')]),
       );
     }
   }
   elements.push(
     hr(),
     actions([
-      button('➕ 添加', { a: DM.addAllowedForm, n: project.name }, 'primary'),
-      button('⬅️ 设置', { a: DM.projectSettings, n: project.name }),
+      button('➕ 添加', { a: DM.addAllowedForm, ...projectCardValue(project) }, 'primary'),
+      button('⬅️ 设置', { a: DM.projectSettings, ...projectCardValue(project) }),
     ]),
     note('管理员始终可用，不受此名单限制；名单为空 = 所有人可用。'),
   );
@@ -1924,7 +1955,7 @@ export function buildAllowlistCard(
  * 机器人）；大群只列前 N，其余走 open_id 手动输入兜底。提交按钮携带项目名（n）。
  */
 export function buildAddAllowedCard(
-  projectName: string,
+  project: ProjectCardIdentity,
   members: { openId: string; name: string }[],
 ): CardObject {
   const MAX = 50;
@@ -1945,16 +1976,16 @@ export function buildAddAllowedCard(
       label: shown.length ? '或直接输入 open_id' : '输入 open_id（未读取到群成员）',
       placeholder: 'ou_xxx',
     }),
-    actions([submitButton('✅ 确认添加', { a: DM.addAllowedSubmit, n: projectName }, 'primary', 'submit_allowed')]),
+    actions([submitButton('✅ 确认添加', { a: DM.addAllowedSubmit, ...projectCardValue(project) }, 'primary', 'submit_allowed')]),
   );
   const tail: CardElement[] = [];
   if (members.length > MAX) tail.push(note(`群成员较多，仅列前 ${MAX} 个；其余请直接输入 open_id。`));
   return card(
     [
-      md(`**添加可使用「${projectName}」的人**`),
+      md(`**添加可使用「${project.name}」的人**`),
       form('add_allowed', formEls),
       ...tail,
-      actions([button('⬅️ 取消', { a: DM.allowlist, n: projectName })]),
+      actions([button('⬅️ 取消', { a: DM.allowlist, ...projectCardValue(project) })]),
     ],
     { header: { title: '➕ 添加白名单成员', template: 'blue' } },
   );

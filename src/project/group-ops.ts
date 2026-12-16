@@ -2,20 +2,28 @@ import type { LarkChannel } from '@larksuiteoapi/node-sdk';
 import { log } from '../core/logger';
 
 /**
- * 读取群成员首页，供 Web 和飞书白名单选择器使用。
+ * 分页读取群成员，供 Web 和飞书白名单选择器使用。
  * @param client 当前机器人的飞书客户端。
  * @param chatId 项目绑定的群 ID。
  */
 export async function fetchChatMembers(client: Pick<LarkChannel['rawClient'], 'im'>, chatId: string): Promise<{ openId: string; name: string }[]> {
   try {
-    const result = await client.im.v1.chatMembers.get({
-      path: { chat_id: chatId },
-      params: { member_id_type: 'open_id', page_size: 100 },
-    });
     const members: { openId: string; name: string }[] = [];
-    for (const item of result.data?.items ?? []) {
-      if (item.member_id) members.push({ openId: item.member_id, name: item.name || `…${item.member_id.slice(-6)}` });
-    }
+    const pages = new Set<string>();
+    let pageToken: string | undefined;
+    do {
+      const result = await client.im.v1.chatMembers.get({
+        path: { chat_id: chatId },
+        params: { member_id_type: 'open_id', page_size: 100, page_token: pageToken },
+      });
+      if (result.code) throw new Error('群成员读取失败，错误码 ' + result.code);
+      for (const item of result.data?.items ?? []) {
+        if (item.member_id) members.push({ openId: item.member_id, name: item.name || `…${item.member_id.slice(-6)}` });
+      }
+      pageToken = result.data?.has_more ? result.data.page_token : undefined;
+      if (!pageToken || pages.has(pageToken)) break;
+      pages.add(pageToken);
+    } while (pageToken);
     return members;
   } catch (err) {
     log.info('console', 'fetch-members-fail', { chatId: chatId.slice(-6), err: String(err) });

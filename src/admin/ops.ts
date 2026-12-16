@@ -10,6 +10,7 @@ import {
   type AppPreferences,
   type CompletionReminderMode,
   type ProjectModelDefault,
+  type ModelUser,
   type ResolvedCompletionReminderConfig,
 } from '../config/schema';
 import { saveConfig } from '../config/store';
@@ -52,7 +53,7 @@ export type AdminWriteOp =
   | { kind: 'setNoMention'; project: ProjectRef; on: boolean }
   | { kind: 'setAutoCompact'; project: ProjectRef; on: boolean }
   | { kind: 'setModelDefault'; project: ProjectRef; model: string | null; effort?: ReasoningEffort }
-  | { kind: 'setBotProjectModelDefault'; backend: string; model: string | null; effort?: ReasoningEffort }
+  | { kind: 'setBotProjectModelDefault'; user?: ModelUser; backend: string; model: string | null; effort?: ReasoningEffort }
   | { kind: 'setAllowedUser'; project: ProjectRef; openId: string; allowed: boolean }
   | { kind: 'renameProject'; project: ProjectRef; name: string }
   | {
@@ -357,6 +358,17 @@ async function performSetBotProjectModelDefault(
     : await validateProjectModelDefault(deps.backendFor(op.backend), op.model, op.effort);
   if (!selected.ok) return selected;
   await deps.writePreferences((preferences) => {
+    if (op.user) {
+      const { openId, name } = op.user;
+      const users = { ...preferences.userModelDefaults };
+      const backends = { ...users[openId]?.backends };
+      if (selected.value) backends[op.backend] = selected.value;
+      else delete backends[op.backend];
+      if (Object.keys(backends).length) users[openId] = { name, backends };
+      else delete users[openId];
+      preferences.userModelDefaults = users;
+      return;
+    }
     const defaults = { ...preferences.projectModelDefaults };
     if (selected.value) defaults[op.backend] = selected.value;
     else delete defaults[op.backend];

@@ -32,6 +32,7 @@ export function reasoningEffortLabel(effort: string): string {
 
 /** Server-side state for a pending `/model` card, keyed by its messageId. */
 export interface ModelCardState {
+  modelSource?: import('../bot/session-store').SessionRecord['modelSource'] | '历史会话（未记录）';
   chatId: string;
   /** the topic (session) whose model/effort this card edits */
   threadId: string;
@@ -64,6 +65,7 @@ export function buildModelCard(state: ModelCardState): CardObject {
   const curLabel = cur?.displayName ?? state.model;
 
   const elements: CardElement[] = [md('🧠 **模型 / 推理强度**')];
+  if (state.modelSource) elements.push(note('模型来源：' + state.modelSource));
 
   if (canPickModel || canPickEffort) {
     elements.push(note('选择后下一轮生效'), hr());

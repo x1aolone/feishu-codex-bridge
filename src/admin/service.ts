@@ -12,6 +12,7 @@ import {
   type AppConfig,
   type CompletionReminderMode,
   type ProjectModelDefault,
+  type ModelUser,
   type ResolvedCompletionReminderConfig,
 } from '../config/schema';
 import {
@@ -123,7 +124,7 @@ export interface AdminService {
   listProjectMembers(botId: string, project: ProjectRef): Promise<{ openId: string; name: string }[] | undefined>;
   setModelDefault(botId: string, project: ProjectRef, model: string | null, effort?: ReasoningEffort): Promise<void>;
   listBackendModels(backend: string): Promise<ModelInfo[] | undefined>;
-  setBotProjectModelDefault(botId: string, backend: string, model: string | null, effort?: ReasoningEffort): Promise<void>;
+  setBotProjectModelDefault(botId: string, backend: string, model: string | null, effort?: ReasoningEffort, user?: ModelUser): Promise<void>;
   setAllowedUser(botId: string, project: ProjectRef, openId: string, allowed: boolean): Promise<void>;
   renameProject(botId: string, project: ProjectRef, name: string): Promise<void>;
   /** 🔔 每 bot 的普通任务结束提醒（写）；经 bot 进程落盘并热更新 LIVE cfg。 */
@@ -284,6 +285,8 @@ export interface AdminBot {
   completionReminder: ResolvedCompletionReminderConfig;
   /** 该机器人的新话题默认模型，按后端 ID 索引。 */
   projectModelDefaults?: Partial<Record<string, ProjectModelDefault>>;
+  userModelDefaults?: NonNullable<AppConfig['preferences']>['userModelDefaults'];
+  interactionUsers?: NonNullable<AppConfig['preferences']>['interactionUsers'];
 }
 
 /** daemon 进程内的实时运行状态（注入 {@link AdminServiceDeps.liveStatus}）。 */
@@ -593,6 +596,8 @@ export function createAdminService(deps: AdminServiceDeps = {}): AdminService {
           connection: run.connection,
           completionReminder: getCompletionReminderConfig(cfg as AppConfig),
           projectModelDefaults: cfg.preferences?.projectModelDefaults,
+          userModelDefaults: cfg.preferences?.userModelDefaults,
+          interactionUsers: cfg.preferences?.interactionUsers,
         });
       }
       return out;
@@ -641,8 +646,8 @@ export function createAdminService(deps: AdminServiceDeps = {}): AdminService {
 
     listBackendModels,
 
-    async setBotProjectModelDefault(botId, backend, model, effort) {
-      await executeWrite(botId, '🤖 设置机器人默认模型', { kind: 'setBotProjectModelDefault', backend, model, effort });
+    async setBotProjectModelDefault(botId, backend, model, effort, user) {
+      await executeWrite(botId, '🤖 设置机器人默认模型', { kind: 'setBotProjectModelDefault', backend, model, effort, user });
     },
 
     async listProjectMembers(botId, ref) {

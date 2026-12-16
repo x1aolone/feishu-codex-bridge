@@ -2159,6 +2159,7 @@ ${UI_PURE_JS}
     if (diag && diagBotId === botId) renderDiagnosis(diagBody);
 
     renderBotProjectModelDefaults(left, b);
+    renderUserModelDefaults(left, b);
     // 📁 项目列表
     var projCard = el('div', 'card');
     var ph = el('h2'); ph.appendChild(document.createTextNode('📁 项目列表 '));
@@ -2632,16 +2633,132 @@ ${UI_PURE_JS}
       row.appendChild(edit);
       section.appendChild(row);
     });
-    if (botModelEditor && botModelEditor.botId === b.appId) section.appendChild(botModelEditor.form);
+    if (botModelEditor && !botModelEditor.personal && botModelEditor.botId === b.appId) section.appendChild(botModelEditor.form);
     root.appendChild(section);
   }
 
-  function openBotProjectModelEditor(section, b, entry, preference) {
+  /**
+   * @param root 机器人详情页左栏。
+   * @param b 当前机器人快照。
+   */
+  function renderUserModelDefaults(root, b) {
+    var section = el('div', 'card');
+    section.appendChild(el('h2', null, '👤 个人默认模型'));
+    section.appendChild(el('div', 'note', '发起新话题时优先使用个人设置，删除后跟随项目。'));
+    var entries = (catalog && catalog.entries) || [];
+    var users = b.userModelDefaults || {};
+    var actions = el('div', 'opt-row');
+    entries.filter(function (entry) { return entry.depState === 'installed'; }).forEach(function (entry) {
+      var add = el('button', 'btn', '＋ 添加用户 · ' + entry.displayName);
+      add.disabled = !b.running;
+      add.onclick = function () { openBotProjectModelEditor(section, b, entry, null, {}); };
+      actions.appendChild(add);
+    });
+    section.appendChild(actions);
+    Object.keys(users).forEach(function (id) {
+      var user = users[id];
+      Object.keys(user.backends).forEach(function (backend) {
+        var entry = entries.find(function (e) { return e.id === backend; }) || { id: backend, displayName: backend };
+        var row = el('div', 'statline');
+        var label = el('span', 'name', user.name);
+        label.title = id;
+        row.appendChild(label);
+        row.appendChild(el('span', 'tag blue', entry.displayName));
+        row.appendChild(modelSummaryNode(el('span', 'note'), backend, user.backends[backend], false));
+        var edit = el('button', 'btn', '编辑');
+        edit.disabled = !b.running;
+        edit.onclick = function () {
+          openBotProjectModelEditor(section, b, entry, user.backends[backend], { openId: id, name: user.name });
+        };
+        var remove = el('button', 'btn danger', '删除');
+        remove.disabled = !b.running;
+        remove.onclick = function () {
+          if (!confirm('删除 ' + user.name + ' 的 ' + entry.displayName + ' 个人模型设置？')) return;
+          remove.disabled = true;
+          postWrite('/api/bots/' + encodeURIComponent(b.appId) + '/user-model-default',
+            { openId: id, name: user.name, backend: backend, model: null }, function () {
+              if (botModelEditor && botModelEditor.botId === b.appId) botModelEditor = null;
+            }).then(function () { remove.disabled = false; });
+        };
+        row.append(edit, remove);
+        section.appendChild(row);
+      });
+    });
+    if (botModelEditor && botModelEditor.personal && botModelEditor.botId === b.appId) section.appendChild(botModelEditor.form);
+    root.appendChild(section);
+  }
+
+  /**
+   * @param form 添加个人模型的表单。
+   * @param b 当前机器人，成员查询固定使用该机器人的项目。
+   * @param backend 已配置该后端的用户从新增列表排除。
+   */
+  function mountUserPicker(form, b, backend) {
+    var users = new Map();
+    function merge(id, name, project) {
+      var configured = (b.userModelDefaults || {})[id];
+      if (configured && configured.backends[backend]) return;
+      var user = users.get(id) || { openId: id, name: '', projects: new Set() };
+      if (name && !name.startsWith('…')) user.name = name;
+      if (project) user.projects.add(project);
+      users.set(id, user);
+    }
+    var projects = b.projects || [];
+    Object.entries(b.userModelDefaults || {}).forEach(function (pair) { merge(pair[0], pair[1].name); });
+    Object.entries(b.interactionUsers || {}).forEach(function (pair) {
+      var user = pair[1];
+      merge(pair[0], user.name);
+      projects.forEach(function (p) {
+        if (user.chatIds.includes(p.chatId)) merge(pair[0], user.name, p.name);
+      });
+    });
+    var search = el('input');
+    search.type = 'search';
+    search.placeholder = '搜索姓名、项目或 open_id';
+    var select = projectSelect('选择用户', []);
+    select.required = true;
+    select.size = 5;
+    var status = el('div', 'note', '正在读取项目群成员…');
+    form.append(search, select, status);
+    function filter() {
+      var query = search.value.trim().toLowerCase();
+      var previous = select.value;
+      select.replaceChildren();
+      users.forEach(function (user) {
+        var label = (user.name || '未获取姓名') + ' · ' + (Array.from(user.projects).join('、') || '已互动') + ' · …' + user.openId.slice(-6);
+        if (!(label + ' ' + user.openId).toLowerCase().includes(query)) return;
+        var option = el('option', null, label);
+        option.value = option.title = user.openId;
+        select.appendChild(option);
+      });
+      select.value = previous;
+    }
+    search.oninput = filter;
+    filter();
+    Promise.allSettled(projects.filter(function (p) { return p.chatId; }).map(function (p) {
+      return readProjectOptions(p, 'members').then(function (members) {
+        members.forEach(function (m) { merge(m.openId, m.name, p.name); });
+        return members.length;
+      });
+    })).then(function (results) {
+      filter();
+      var failed = results.filter(function (r) { return r.status === 'rejected' || !r.value; }).length;
+      status.textContent = '可选 ' + users.size + ' 人' + (failed ? '，' + failed + ' 个群未返回成员' : '');
+    });
+    return function () {
+      var user = users.get(select.value);
+      if (user) return { openId: user.openId, name: user.name || '…' + user.openId.slice(-6) };
+    };
+  }
+
+  function openBotProjectModelEditor(section, b, entry, preference, person) {
     if (botModelEditor) botModelEditor.form.remove();
     var form = el('form', 'project-editor');
-    form.appendChild(el('div', 'note', '设置 ' + entry.displayName + ' 的默认模型'));
+    var target = person ? (person.name || '个人') : '机器人';
+    form.appendChild(el('div', 'note', '设置 ' + target + ' 的 ' + entry.displayName + ' 默认模型'));
+    var getUser = person && !person.openId ? mountUserPicker(form, b, entry.id) : function () { return person; };
     var controls = el('div', 'opt-row');
-    var save = el('button', 'btn primary', '保存机器人默认模型');
+    var save = el('button', 'btn primary', person ? '保存个人默认模型' : '保存机器人默认模型');
     save.type = 'submit';
     var cancel = el('button', 'btn', '取消');
     cancel.type = 'button';
@@ -2653,16 +2770,23 @@ ${UI_PURE_JS}
     controls.appendChild(cancel);
     form.appendChild(controls);
     section.appendChild(form);
-    botModelEditor = { botId: b.appId, form: form };
+    botModelEditor = { botId: b.appId, form: form, personal: Boolean(person) };
     var models = fetchBackendModels(entry.id);
-    var getValue = mountDefaultModelFields({ form: form, controls: controls, save: save }, models, preference, '后端自带默认模型');
+    var getValue = mountDefaultModelFields({ form: form, controls: controls, save: save }, models, preference, person ? '请选择模型' : '后端自带默认模型');
     form.onsubmit = function (event) {
       event.preventDefault();
       if (save.disabled) return;
-      save.disabled = true;
       var body = getValue();
+      var user = getUser();
+      if (person && (!user || !body.model)) { toast('请选择用户和模型'); return; }
+      if (user) {
+        body.openId = user.openId;
+        body.name = user.name;
+      }
+      save.disabled = true;
       body.backend = entry.id;
-      postWrite('/api/bots/' + encodeURIComponent(b.appId) + '/project-model-default', body, function () {
+      var action = person ? '/user-model-default' : '/project-model-default';
+      postWrite('/api/bots/' + encodeURIComponent(b.appId) + action, body, function () {
         if (botModelEditor && botModelEditor.form === form) botModelEditor = null;
       }).then(function () { save.disabled = false; });
     };

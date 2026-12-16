@@ -402,7 +402,7 @@ export function createWebServer(opts: WebServerOptions): WebServer {
       return;
     }
 
-    const botModelDefaultMatch = /^\/api\/bots\/([^/]+)\/project-model-default$/.exec(pathName);
+    const botModelDefaultMatch = /^\/api\/bots\/([^/]+)\/(project-model-default|user-model-default)$/.exec(pathName);
     if (req.method === 'POST' && botModelDefaultMatch) {
       let body: Record<string, unknown>;
       try {
@@ -415,10 +415,19 @@ export function createWebServer(opts: WebServerOptions): WebServer {
         sendJson(res, 400, { error: 'invalid_input', message: '请选择项目后端和默认模型。' });
         return;
       }
+      let user;
+      if (botModelDefaultMatch[2] === 'user-model-default') {
+        if (typeof body.openId !== 'string' || !/^ou_[a-zA-Z0-9_-]+$/.test(body.openId) ||
+            typeof body.name !== 'string' || !body.name.trim() || body.name.length > 200) {
+          sendJson(res, 400, { error: 'invalid_input', message: '请选择有效的飞书用户。' });
+          return;
+        }
+        user = { openId: body.openId, name: body.name.trim() };
+      }
       try {
         await opts.service.setBotProjectModelDefault(
           decodeURIComponent(botModelDefaultMatch[1]!), body.backend, body.model,
-          typeof body.effort === 'string' ? body.effort as ReasoningEffort : undefined,
+          typeof body.effort === 'string' ? body.effort as ReasoningEffort : undefined, user,
         );
         sendJson(res, 200, { ok: true });
       } catch (err) {

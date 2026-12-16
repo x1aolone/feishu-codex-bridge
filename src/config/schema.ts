@@ -96,7 +96,15 @@ export interface AppAccess {
   allowedChats?: string[];
 }
 
+export interface ModelUser {
+  openId: string;
+  name: string;
+}
+
 export interface AppPreferences {
+  /** 按当前应用的 open_id 和后端隔离个人模型。 */
+  userModelDefaults?: Record<string, { name: string; backends: Record<string, ProjectModelDefault> }>;
+  interactionUsers?: Record<string, { name: string; lastSeenAt: number; chatIds: string[] }>;
   /** Opt-in Feishu ASR; unavailable recognition preserves the original audio. */
   voice?: import('../voice/types').VoiceConfig;
   /** 空白项目的默认父目录。仅通过 config.json 配置；缺省时仍使用

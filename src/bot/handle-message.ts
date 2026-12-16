@@ -350,17 +350,33 @@ export function pickDefault(
   prefer?: { model?: string; effort?: ReasoningEffort },
   botDefault?: { model?: string; effort?: ReasoningEffort },
 ): { model: string; effort: ReasoningEffort } {
-  for (const preference of [prefer, botDefault]) {
+  const { model, effort } = resolveDefault(models, prefer, botDefault);
+  return { model, effort };
+}
+
+/**
+ * @param models 当前后端的模型目录。
+ * @param project 项目默认值。
+ * @param bot 机器人默认值。
+ * @param user 发起人的个人默认值。
+ */
+function resolveDefault(
+  models: ModelInfo[],
+  project?: { model?: string; effort?: ReasoningEffort },
+  bot?: { model?: string; effort?: ReasoningEffort },
+  user?: { model?: string; effort?: ReasoningEffort },
+) {
+  for (const [preference, modelSource] of [[user, '个人默认模型'], [project, '项目默认模型'], [bot, '机器人默认模型']] as const) {
     if (!preference?.model) continue;
     const preferred = models.find((model) => model.id === preference.model && !model.hidden);
     if (!preferred) continue;
     // 强度仅交给支持该档位的已选模型。
     const supported = preferred.supportedEfforts ?? [];
     const effort = preference.effort && supported.includes(preference.effort) ? preference.effort : preferred.defaultEffort;
-    return { model: preferred.id, effort };
+    return { model: preferred.id, effort, modelSource };
   }
   const model = models.find((item) => item.isDefault && !item.hidden) ?? models.find((item) => !item.hidden) ?? models[0];
-  return { model: model?.id ?? 'gpt-5.5', effort: model?.defaultEffort ?? 'medium' };
+  return { model: model?.id ?? 'gpt-5.5', effort: model?.defaultEffort ?? 'medium', modelSource: '后端默认模型' as const };
 }
 
 /**
@@ -919,6 +935,40 @@ export function createOrchestrator(
   }
 
   // ── inbound messages ──────────────────────────────────────────────
+  /**
+   * @param msg 机器人收到的消息，只记录发送人和交互范围。
+   */
+  function rememberSender(msg: NormalizedMessage) {
+    const id = msg.senderId;
+    if (!id?.startsWith('ou_')) return;
+    const chatId = msg.chatType === 'group' ? msg.chatId : undefined;
+    const name = msg.senderName?.trim();
+    const previous = cfg.preferences?.interactionUsers?.[id];
+    const now = Date.now();
+    if (previous && now - previous.lastSeenAt < 60000 && (!name || previous.name === name)
+      && (!chatId || previous.chatIds.includes(chatId))) return;
+    void writePreferences((prefs) => {
+      const current = prefs.interactionUsers?.[id];
+      const chatIds = new Set(current?.chatIds);
+      if (chatId) chatIds.add(chatId);
+      prefs.interactionUsers = {
+        ...prefs.interactionUsers,
+        [id]: { name: name || current?.name || '', lastSeenAt: now, chatIds: [...chatIds] },
+      };
+    }).catch((err) => log.fail('intake', err, { phase: 'remember-sender' }));
+  }
+
+  /**
+   * @param models 当前后端可选模型。
+   * @param backendId 话题所属后端。
+   * @param project 话题绑定项目。
+   * @param senderId 首条消息的发送人。
+   */
+  function topicDefault(models: ModelInfo[], backendId: string, project: Project | undefined, senderId: string) {
+    return resolveDefault(models, { model: project?.defaultModel, effort: project?.defaultEffort },
+      botProjectModelDefault(backendId), cfg.preferences?.userModelDefaults?.[senderId]?.backends[backendId]);
+  }
+
   const onMessage = async (msg: NormalizedMessage): Promise<void> => {
     if (seenInbound.seen(msg.messageId)) {
       log.info('intake', 'reject', { reason: 'duplicate', msgId: msg.messageId });
@@ -932,6 +982,7 @@ export function createOrchestrator(
     });
 
     if (msg.chatType === 'p2p') {
+      rememberSender(msg);
       // 本地 CLI Stop 续聊：owner 在私聊里回复任务完成卡 → 把文本喂回本地 agent。
       // 必须抢在 handleDmConsole（任意 p2p 消息都会弹菜单卡）之前；命中即不再下传。
       if (cliBridge?.onMessage({
@@ -971,6 +1022,8 @@ export function createOrchestrator(
       }
       return;
     }
+
+    rememberSender(msg);
 
     // 多维表格「发送消息卡片」等 card 2.0 交互卡片：推送事件 / 旧版 content 只给降级
     // 占位（SDK 归一化成 "[interactive card]"，或「请升级至最新版本客户端…」），真正的
@@ -1507,19 +1560,18 @@ export function createOrchestrator(
         let titleJobKey: string | undefined;
         const neverSeen = !thread;
         let model = prior?.model;
+        let modelSource = prior?.modelSource;
         let effort = prior?.effort;
         // Match new-topic initialization for single-session groups. Older flat
         // sessions may also lack these fields; bind the next ordinary turn to
         // explicit defaults so the card describes what we actually request.
         if (!thread || (flat && !goal && !model)) {
           const be = backendFor(prior?.backend ?? project?.backend);
-          const defaults = pickDefault(await listModels(be), {
-            model: project?.defaultModel,
-            effort: project?.defaultEffort,
-          }, botProjectModelDefault(be.id));
+          const defaults = topicDefault(await listModels(be), be.id, project, msg.senderId);
+          if (!model) modelSource = defaults.modelSource;
           model ??= defaults.model;
           effort ??= defaults.effort;
-          if (prior) await patchSession(sessionKey, { model, effort });
+          if (prior) await patchSession(sessionKey, { model, effort, modelSource });
         }
         // codex's history is EMPTY when the session is brand-new (neverSeen) OR a
         // resume failed and we fell back to a new thread (recreated) — both want
@@ -1544,6 +1596,7 @@ export function createOrchestrator(
             backend: be.id,
             titleJobKey,
             model,
+            modelSource,
             effort,
             // `text` is already file-woven when preIngested; use the raw
             // `summaryText` (handleTurn's original) so the session label isn't
@@ -1566,6 +1619,7 @@ export function createOrchestrator(
             await upsertSession({
               ...prior,
               model,
+              modelSource,
               effort,
               cwd,
               sessionId: thread.sessionId,
@@ -1618,6 +1672,7 @@ export function createOrchestrator(
           thread,
           model,
           effort,
+          modelSource,
           firstText,
           voice: ingested.voice,
           images,
@@ -1778,13 +1833,10 @@ export function createOrchestrator(
       const tIntake = Date.now();
       let tResolveDone = tIntake;
       const threadP = (async () => {
-        const { model, effort } = pickDefault(await listModels(be), {
-          model: project?.defaultModel,
-          effort: project?.defaultEffort,
-        }, botProjectModelDefault(be.id));
+        const { model, effort, modelSource } = topicDefault(await listModels(be), be.id, project, msg.senderId);
         const thread = await be.startThread({ cwd, model, effort, mode: perm.mode, network: perm.network, autoCompact: perm.autoCompact });
         tResolveDone = Date.now();
-        return { thread, model, effort };
+        return { thread, model, effort, modelSource };
       })();
       // Download any attached/forwarded images so the opening turn can see them,
       // and any file attachments (their paths get woven into the prompt text).
@@ -1792,13 +1844,14 @@ export function createOrchestrator(
       const ingestP = ingestContext(msg, text);
       let thread: AgentThread;
       let model: string;
+      let modelSource: SessionRecord['modelSource'];
       let effort: ReasoningEffort;
       let images: string[] | undefined;
       let firstText: string;
       let voiceReply: VoiceReply | undefined;
       try {
         const [started, imgs, ingested] = await Promise.all([threadP, imagesP, ingestP]);
-        ({ thread, model, effort } = started);
+        ({ thread, model, effort, modelSource } = started);
         images = imgs;
         firstText = ingested.text || '你好，我们开始吧。';
         voiceReply = ingested.voice;
@@ -1823,6 +1876,7 @@ export function createOrchestrator(
         voice: voiceReply,
         images,
         model,
+        modelSource,
         effort,
         cwd,
         mode: perm.mode,
@@ -1902,10 +1956,8 @@ export function createOrchestrator(
         const [rec, project] = await Promise.all([getSession(sessionKey), getProjectByChatId(msg.chatId)]);
         const be = backendFor(rec?.backend ?? project?.backend);
         const models = await listModels(be);
-        // Seed the /model card's "current" from the project default (when this
-        // topic has no session record yet) so a fresh topic shows what it WILL
-        // start on; pickDefault validates it against the live list.
-        const def = pickDefault(models, { model: project?.defaultModel, effort: project?.defaultEffort }, botProjectModelDefault(be.id));
+        // 新话题和 /model 共用默认值优先级，已绑定的会话优先展示实际记录。
+        const def = topicDefault(models, be.id, project, msg.senderId);
         // 记录里跨后端污染的 model id（旧版未路由的 /model 卡写入）不在本后端
         // 列表里——回落默认，别把坏值当 select 初值渲染。
         const recModel = rec?.model && models.some((m) => m.id === rec.model) ? rec.model : undefined;
@@ -1915,6 +1967,7 @@ export function createOrchestrator(
           requesterOpenId: msg.senderId,
           models,
           model: recModel ?? def.model,
+          modelSource: recModel ? rec?.modelSource ?? '历史会话（未记录）' : def.modelSource,
           effort: rec?.effort ?? def.effort,
           backend: be.id,
           createdAt: Date.now(),
@@ -2130,6 +2183,7 @@ export function createOrchestrator(
           backend: be.id,
           titleJobKey,
           model: rec?.model,
+          modelSource: rec?.modelSource,
           effort: rec?.effort,
           summary: '(新会话)',
           createdAt: Date.now(),
@@ -2293,7 +2347,8 @@ export function createOrchestrator(
         if (m && m.supportedEfforts.length && !m.supportedEfforts.includes(state.effort)) {
           state.effort = m.defaultEffort;
         }
-        await patchSession(state.threadId, { model: state.model, effort: state.effort });
+        state.modelSource = '话题手动指定';
+        await patchSession(state.threadId, { model: state.model, effort: state.effort, modelSource: state.modelSource });
         state.note = `✅ 已切换模型「${m?.displayName ?? option}」，下一轮生效`;
         return buildModelCard(state);
       });
@@ -4032,6 +4087,7 @@ export function createOrchestrator(
   }
 
   interface LaunchOpts {
+    modelSource?: SessionRecord['modelSource'];
     voice?: VoiceReply;
     chatId: string;
     replyTo: string;
@@ -4258,6 +4314,7 @@ export function createOrchestrator(
         backend: opts.backendId ?? DEFAULT_BACKEND_ID,
         titleJobKey: opts.titleJobKey,
         model: opts.model,
+        modelSource: opts.modelSource,
         effort: opts.effort,
         summary: opts.summary ?? opts.firstText.slice(0, 80),
         createdAt: Date.now(),
@@ -4895,6 +4952,7 @@ export function createOrchestrator(
         backend: opts.backendId ?? DEFAULT_BACKEND_ID,
         titleJobKey: opts.titleJobKey,
         model: opts.model,
+        modelSource: opts.modelSource,
         effort: opts.effort,
         summary: opts.summary ?? objective.slice(0, 80),
         createdAt: Date.now(),

@@ -11,6 +11,8 @@ import { DEFAULT_BACKEND_ID, type ReasoningEffort } from '../agent/types';
  * model/effort overrides stick.
  */
 export interface SessionRecord {
+  /** 记录选择时的来源，老会话缺失时不反推。 */
+  modelSource?: '个人默认模型' | '项目默认模型' | '机器人默认模型' | '后端默认模型' | '话题手动指定';
   /** Feishu topic thread_id (the key) */
   threadId: string;
   chatId: string;

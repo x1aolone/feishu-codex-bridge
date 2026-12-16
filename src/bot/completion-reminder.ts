@@ -57,13 +57,15 @@ export async function sendCompletionReminderReply(
   if (input.cardUpdated && !policyMatch) return 'skipped';
   if (deps.dedupe.seen(input.cardMsgId)) return 'skipped';
 
+  const reminder = deps.cfg.preferences?.completionReminder;
   const content = buildCompletionReminderContent({
     requesterOpenId: input.requesterOpenId,
     outcome: input.outcome,
     elapsedMs,
     summary: input.summary,
     cardUpdated: input.cardUpdated,
-    successFooter: deps.cfg.preferences?.completionReminder?.successFooter,
+    successFooter: reminder?.successFooter,
+    successFooterPreset: reminder?.successFooterPreset,
   });
   try {
     await deps.channel.rawClient.im.v1.message.reply({

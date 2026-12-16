@@ -1,5 +1,6 @@
-import type { CompletionReminderOutcome } from '../config/schema';
+import type { CompletionReminderConfig, CompletionReminderOutcome } from '../config/schema';
 import { COMPLETION_REMINDER_COPY } from './completion-reminder-copy';
+import { SELF_IMPROVEMENT_FOOTERS } from './completion-reminder-footer-copy';
 
 /** Payload inputs for the extra Feishu reply emitted after a run card settles. */
 export interface CompletionReminderPost {
@@ -13,6 +14,9 @@ export interface CompletionReminderPost {
 
   /** 成功提醒末尾追加的文字。 */
   successFooter?: string;
+
+  /** 成功提醒尾句的预设。 */
+  successFooterPreset?: CompletionReminderConfig['successFooterPreset'];
 }
 
 /** Human-readable wall-clock duration, rounded down to whole seconds. */
@@ -39,7 +43,7 @@ export function buildCompletionReminderContent(input: CompletionReminderPost): s
   const elapsed = formatCompletionElapsed(input.elapsedMs);
   const copy = COMPLETION_REMINDER_COPY[input.outcome];
   const variants = input.cardUpdated ? copy.updated : copy.updateFailed;
-  const template = variants[Math.floor(Math.random() * variants.length)]!;
+  const template = pickReminderCopy(variants);
   const message = template.replace(/\{任务\}|\{耗时\}/g, (placeholder) => placeholder === '{任务}' ? task : elapsed);
   const separator = message.startsWith('「') ? '' : ' ';
 
@@ -49,10 +53,14 @@ export function buildCompletionReminderContent(input: CompletionReminderPost): s
       { tag: 'text', text: ` ${copy.icon}${separator}${message}` },
     ],
   ];
-  const footer = typeof input.successFooter === 'string' ? input.successFooter.trim() : '';
-  if (input.outcome === 'done' && footer) {
-    // 用不换行空格保留空白段落，避免飞书客户端折叠空段。
-    content.push([{ tag: 'text', text: '\u00a0' }], [{ tag: 'text', text: footer }]);
+  if (input.outcome === 'done') {
+    const footer = input.successFooterPreset === 'self-improvement'
+      ? pickReminderCopy(SELF_IMPROVEMENT_FOOTERS)
+      : typeof input.successFooter === 'string' ? input.successFooter.trim() : '';
+    if (footer) {
+      // 用不换行空格保留空白段落，避免飞书客户端折叠空段。
+      content.push([{ tag: 'text', text: '\u00a0' }], [{ tag: 'text', text: footer }]);
+    }
   }
 
   return JSON.stringify({
@@ -61,6 +69,14 @@ export function buildCompletionReminderContent(input: CompletionReminderPost): s
       content,
     },
   });
+}
+
+/**
+ * 随机选取一条提醒文案。
+ * @param variants 非空文案列表。
+ */
+function pickReminderCopy(variants: readonly [string, ...string[]]): string {
+  return variants[Math.floor(Math.random() * variants.length)]!;
 }
 
 function compactSummary(summary?: string): string {

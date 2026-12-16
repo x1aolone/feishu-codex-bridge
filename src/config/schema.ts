@@ -58,6 +58,9 @@ export interface CompletionReminderConfig {
 
   /** 成功提醒末尾追加的文字。 */
   successFooter?: string;
+
+  /** 启用自我提升提示时，从预设文案中随机选择成功提醒的尾句。 */
+  successFooterPreset?: 'self-improvement';
 }
 
 /** Fully-resolved completion-reminder preferences. */

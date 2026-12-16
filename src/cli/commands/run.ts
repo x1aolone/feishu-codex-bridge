@@ -3,7 +3,6 @@ import { startBridge } from '../../bot/bridge';
 import { runSupervisor } from '../../bot/supervisor';
 import { acquireSingleInstanceLock, BridgeAlreadyRunningError } from '../../core/single-instance';
 import { refuseIfMigrated } from '../../core/vonvon-migration';
-import { sendVonvonNoticeOnce } from '../../core/vonvon-notice';
 import { LAUNCHD_LABEL, statusLaunchd, uninstallLaunchd } from '../../service/launchd';
 import { clearServicePid, recordServicePid } from '../../service/win-startup';
 import { activeBots, loadBots } from '../../config/bots';
@@ -224,8 +223,6 @@ async function runSingle(botName?: string): Promise<void> {
   const handle = await startBridge({ cfg, appSecret: secret, fallbackCwd });
   // 配置长连接需要 bridge 在线，启动后继续检查用户发布的订阅更新。
   void announceEventsWhenLive(ready);
-  // macOS 上第一次成功启动时，给主人私聊一次 Vonvon Bot 推荐。不等它、不会抛，失败只记日志。
-  void sendVonvonNoticeOnce({ cfg, channel: handle.channel });
 
   // ── Web 控制台 / supervisor IPC（按进程形态二选一）────────────────────────
   let webConsole: MountedWebConsole | undefined;

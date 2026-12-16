@@ -2,21 +2,18 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { VONVON_RECOMMENDATION } from '../src/core/vonvon-notice';
 import { runRestart, runStart, runStatus, runStop } from '../src/cli/commands/daemon';
 import { BridgeAlreadyRunningError } from '../src/core/single-instance';
 import { runRun } from '../src/cli/commands/run';
 
 // 0.6.15 的命令入口：Vonvon Bot 的迁移标记在，start / restart / run（含 launchd 拉起的、
 // supervisor 子进程）一律拒绝，而且发生在读 bot 配置、跑向导、拿单实例锁之前；stop / status
-// 只给一行提示；没迁移时 macOS 上 start / status 多一行推荐。Vonvon Bot 只有 Mac 版，所以
-// 这些只在 macOS 上生效，Windows、Linux 和 0.6.14 完全一样（有标记也照常启动）。
+// 只给一行迁移提示。迁移标记只在 macOS 上生效，Windows、Linux 有标记也照常启动。
 // 标记读不清（数据目录没有搜索权限）照样拒绝，但提示换成「读不了目录」，也不卸 launchd 服务。
 // 数据目录用 vi.mock 指到临时目录，绝不碰真实的 ~/.feishu-codex-bridge。
 
 const h = vi.hoisted(() => ({
   marker: '/nonexistent-bridge-dir-for-test/vonvon-migration.json',
-  notice: '/nonexistent-bridge-dir-for-test/vonvon-notice.json',
   label: 'ai.feishu-codex-bridge.bot',
   loadBots: vi.fn(),
   activeBots: vi.fn(),
@@ -40,9 +37,6 @@ vi.mock('../src/config/paths', () => ({
   paths: {
     get vonvonMigrationFile() {
       return h.marker;
-    },
-    get vonvonNoticeFile() {
-      return h.notice;
     },
   },
 }));
@@ -104,8 +98,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   dir = mkdtempSync(join(tmpdir(), 'vonvon-gate-'));
   h.marker = join(dir, 'vonvon-migration.json');
-  h.notice = join(dir, 'bots', 'cli_a', 'vonvon-notice.json');
-  mkdirSync(join(dir, 'bots', 'cli_a'), { recursive: true });
   h.loadBots.mockResolvedValue({ bots: [bot] });
   h.activeBots.mockReturnValue([bot]);
   h.ensureOnboarded.mockResolvedValue(ready);
@@ -366,7 +358,7 @@ describe('start / restart：看到标记就拒绝，什么都不装', () => {
     expect(h.ensureOnboarded).not.toHaveBeenCalled();
     expect(errOut()).toContain('请在 Vonvon Bot 里使用');
     expect(errOut()).toContain(h.marker);
-    expect(out()).not.toContain(VONVON_RECOMMENDATION);
+    expect(out()).not.toContain('推荐改用 Vonvon Bot');
   });
 
   it('restart 被拒：不 kickstart 服务', async () => {
@@ -393,12 +385,12 @@ describe('stop / status：标记在时给一行提示', () => {
     expect(out()).not.toContain('Vonvon Bot');
   });
 
-  it('status 有标记：提示迁移，不再推荐（即使在 macOS）', async () => {
+  it('status 有标记：提示迁移', async () => {
     setPlatform('darwin');
     migrate();
     await runStatus();
     expect(out()).toContain('已经迁到 Vonvon Bot');
-    expect(out()).not.toContain(VONVON_RECOMMENDATION);
+    expect(out()).not.toContain('推荐改用 Vonvon Bot');
     expect(process.exitCode).toBe(0);
   });
 });
@@ -466,18 +458,20 @@ describe('非 macOS：Vonvon Bot 只有 Mac 版，有标记也和 0.6.14 一样�
   );
 });
 
-describe('没迁移：只有 macOS 的 start / status 多一行推荐，Windows、Linux 和 0.6.14 一样', () => {
-  it('macOS：start 输出推荐', async () => {
+describe('没有迁移标记：正常启动并显示服务状态', () => {
+  it('macOS：start 正常安装服务，输出启动状态', async () => {
     setPlatform('darwin');
     await runStart();
     expect(h.install).toHaveBeenCalledTimes(1);
-    expect(out()).toContain(VONVON_RECOMMENDATION);
+    expect(out()).toContain('后台服务已安装并启动');
+    expect(out()).not.toContain('Vonvon Bot');
   });
 
-  it('macOS：status 输出推荐', async () => {
+  it('macOS：status 输出服务状态', async () => {
     setPlatform('darwin');
     await runStatus();
-    expect(out()).toContain(VONVON_RECOMMENDATION);
+    expect(h.status).toHaveBeenCalledTimes(1);
+    expect(out()).not.toContain('Vonvon Bot');
   });
 
   it.each(['linux', 'win32'] as const)('%s：start 和 status 都不提 Vonvon Bot', async (platform) => {
@@ -489,15 +483,9 @@ describe('没迁移：只有 macOS 的 start / status 多一行推荐，Windows�
     expect(out() + errOut()).not.toContain('Vonvon');
     expect(process.exitCode).toBe(0);
   });
-
-  it('macOS 的 stop 不加推荐（只在 start / status 加）', async () => {
-    setPlatform('darwin');
-    await runStop();
-    expect(out()).not.toContain(VONVON_RECOMMENDATION);
-  });
 });
 
-describe('run 启动成功后：macOS 给主人发一次私聊，失败不影响启动', () => {
+describe('run 正常启动', () => {
   // vitest 的 worker 是带 IPC 的子进程（process.send 有值），run 会把它当成 supervisor 子进程；
   // 这里要走独立 daemon 的分支。
   const realSend = process.send;
@@ -515,31 +503,11 @@ describe('run 启动成功后：macOS 给主人发一次私聊，失败不影响
     await vi.waitFor(() => expect(h.mountWebConsole).toHaveBeenCalled());
   }
 
-  it('macOS：启动后给主人私聊一次，并记下', async () => {
+  it('macOS：正常启动，且不发送推荐私聊', async () => {
     setPlatform('darwin');
     await startRun();
-    await vi.waitFor(() => expect(h.create).toHaveBeenCalledTimes(1));
-    const call = h.create.mock.calls[0]![0] as { params: { receive_id_type: string }; data: { receive_id: string } };
-    expect(call.params.receive_id_type).toBe('open_id');
-    expect(call.data.receive_id).toBe('ou_owner');
     expect(h.acquire).toHaveBeenCalledTimes(1);
-  });
-
-  it('macOS：第二次启动（记录已在）不再发', async () => {
-    setPlatform('darwin');
-    writeFileSync(h.notice, '{"version":1}');
-    await startRun();
-    await new Promise((r) => setTimeout(r, 50));
     expect(h.create).not.toHaveBeenCalled();
-  });
-
-  it('macOS：私聊发失败，bot 照常启动完成', async () => {
-    setPlatform('darwin');
-    h.create.mockRejectedValue(new Error('send failed'));
-    await startRun(); // waitFor 到 mountWebConsole 说明启动流程走完了
-    await vi.waitFor(() => expect(h.create).toHaveBeenCalled());
-    expect(h.startBridge).toHaveBeenCalledTimes(1);
-    expect(process.exitCode ?? 0).toBe(0);
   });
 
   it('Linux：启动正常，不发私聊', async () => {

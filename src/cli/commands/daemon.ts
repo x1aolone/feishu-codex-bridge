@@ -1,7 +1,6 @@
 import { ensureOnboarded } from '../../bot/onboarding';
 import { activeBots, loadBots } from '../../config/bots';
 import { printMigratedNote, refuseIfMigrated } from '../../core/vonvon-migration';
-import { printVonvonRecommendation } from '../../core/vonvon-notice';
 import { getServiceAdapter, type ServiceStatus } from '../../service/adapter';
 import { readWebConsole, type WebConsoleRecord } from '../../web/discovery';
 
@@ -32,7 +31,6 @@ export async function runStart(): Promise<void> {
       console.log('  下一步：运行 `feishu-codex-bridge web` 获取控制台登录链接，在浏览器里扫码创建第一个机器人。');
       console.log('  （建完机器人后它会自动成为活跃 bot，重启服务即上线。）');
       printStatus(status);
-      printVonvonRecommendation();
       return;
     }
     // Fresh / legacy single-bot install (TTY)：onboard (maybe scan-create) the
@@ -61,7 +59,6 @@ export async function runStart(): Promise<void> {
   const status = await getServiceAdapter().install();
   console.log(installedNote());
   printStatus(status);
-  printVonvonRecommendation();
 }
 
 export async function runStop(): Promise<void> {
@@ -84,8 +81,7 @@ export async function runStatus(): Promise<void> {
   // 文件（带 pid 活性校验）是 daemon 级的「确有进程在跑」信号，补进来消除误导。
   const live = readWebConsole();
   printStatus(status, live);
-  // 已迁移的机器上提示迁移；没迁移才推荐（只在 macOS）。
-  if (!printMigratedNote()) printVonvonRecommendation();
+  printMigratedNote();
 }
 
 export async function runLogs(follow: boolean): Promise<void> {

@@ -1,4 +1,5 @@
 import { VOICE_TITLE, VOICE_DESCRIPTION, VOICE_NOTICE, VOICE_DOC_URL } from '../voice/view';
+import { EFFORT_LABEL } from '../card/command-cards';
 /**
  * Web 控制台前端 —— 单文件内嵌 HTML（零依赖、零构建）。
  *
@@ -29,6 +30,23 @@ import { VOICE_TITLE, VOICE_DESCRIPTION, VOICE_NOTICE, VOICE_DOC_URL } from '../
  * 约束：纯字符串拼接、不用反引号 / ${}（这段会被原样塞进 <script>）。
  */
 export const UI_PURE_JS = `
+  var projectEffortLabels = ${JSON.stringify(EFFORT_LABEL)};
+
+  /**
+   * @param effort 后端返回的推理强度标识。
+   */
+  function projectEffortLabel(effort) {
+    return Object.prototype.hasOwnProperty.call(projectEffortLabels, effort) ? projectEffortLabels[effort] : effort;
+  }
+
+  /**
+   * @param p 项目快照中保存的默认模型和强度。
+   */
+  function projectModelSummary(p) {
+    if (!p.defaultModel) return '后端默认';
+    return p.defaultModel + (p.defaultEffort ? ' · 强度 ' + projectEffortLabel(p.defaultEffort) : '');
+  }
+
   function eventDiagnosisView(d) {
     if (!d) return { icon: '⚠️', title: '事件订阅未检测', detail: '未获取到事件订阅诊断结果，请重试。', showConfig: true };
     var version = d.version || '?';
@@ -2357,6 +2375,7 @@ ${UI_PURE_JS}
       if (p.origin === 'joined') meta.appendChild(el('span', 'tag', '🔗 已加入'));
       meta.appendChild(el('span', 'tag ' + (p.mode === 'full' ? 'orange' : 'green'), '🔐 ' + permissionSummary(p)));
       meta.appendChild(el('span', 'tag blue', '🧠 ' + p.backend));
+      meta.appendChild(el('span', 'tag', '🤖 默认模型 ' + projectModelSummary(p)));
       meta.appendChild(el('span', 'tag', '🧵 ' + p.sessionCount + ' 话题'));
       meta.appendChild(el('span', 'tag', '✋ 免@：' + (p.noMention ? '开' : '关')));
       item.appendChild(meta);
@@ -2503,12 +2522,11 @@ ${UI_PURE_JS}
       model.value = current.id;
       editor.form.insertBefore(model, editor.controls);
       editor.form.insertBefore(effort, editor.controls);
-      var labels = { none:'无', minimal:'极简', low:'低', medium:'中', high:'高', xhigh:'极高', max:'最高', ultra:'超强' };
       function syncEffort(preferred) {
         var row = models.find(function (m) { return m.id === model.value; });
         var values = row.supportedEfforts;
         var options = projectSelect('推理强度', values.map(function (value) {
-          return { label: '推理强度：' + (labels[value] || value), value: value };
+          return { label: '推理强度：' + projectEffortLabel(value), value: value };
         }));
         effort.replaceWith(options);
         effort = options;
@@ -2669,7 +2687,7 @@ ${UI_PURE_JS}
     d.appendChild(el('hr', 'hr'));
 
     d.appendChild(el('div', null, '🤖 默认模型 / 推理强度'));
-    d.appendChild(el('div', 'note', (p.defaultModel || '后端默认（未设）') + (p.defaultEffort ? ' · 强度 ' + p.defaultEffort : '') + ' · 新话题生效'));
+    d.appendChild(el('div', 'note', projectModelSummary(p) + ' · 新话题生效'));
     if (drawerEditing === 'model-default') renderProjectModels(d, p);
     else {
       var modelButton = el('button', 'btn', '设置默认模型');

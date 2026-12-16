@@ -850,6 +850,18 @@ export function createOrchestrator(
    * 结果，让下次调用重试；见 codex-appserver/backend.listModels）。 */
   const listModels = (be: AgentBackend = backend): Promise<ModelInfo[]> => be.listModels();
 
+  /**
+   * @param project 当前项目。
+   * @param context 设置卡片的会话类型。
+   * @param notice 私聊设置保存后的提示。
+   */
+  async function projectSettingsCard(project: Project, context: 'group' | 'dm', notice?: string) {
+    const botDefault = botProjectModelDefault(project.backend);
+    const models = project.defaultModel || botDefault ? await listModels(backendFor(project.backend)).catch(() => []) : [];
+    if (context === 'group') return buildGroupSettingsCard(project, botDefault, models);
+    return buildProjectSettingsCard(project, backendDisplayName(project.backend), notice, botDefault, models);
+  }
+
   // Feishu gives bots no way to mark a message "已读" (read receipts are a
   // human-client signal), so a reaction stands in for one. Best-effort — a
   // missing im:message.reactions:write_only scope just means no reaction appears.
@@ -1188,7 +1200,7 @@ export function createOrchestrator(
       return;
     }
     await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, async () => {
-      await sendManagedCard(channel, msg.chatId, buildGroupSettingsCard(project, botProjectModelDefault(project.backend)), msg.messageId);
+      await sendManagedCard(channel, msg.chatId, await projectSettingsCard(project, 'group'), msg.messageId);
       log.info('card', 'group-settings', { project: project.name });
     });
   }
@@ -3577,7 +3589,7 @@ export function createOrchestrator(
         if (project) {
           const r = await performSetNoMention({ projectName: { chatId: project.chatId }, on });
           log.info('console', 'group-nomention', { project: project.name, on });
-          return buildGroupSettingsCard(r.ok ? r.project : { ...project, noMention: on }, botProjectModelDefault(project.backend));
+          return projectSettingsCard(r.ok ? r.project : { ...project, noMention: on }, 'group');
         }
         return buildGroupSettingsCard({ name: '本群', kind: 'multi', noMention: on });
       });
@@ -3592,7 +3604,7 @@ export function createOrchestrator(
           // 消息重绑生效——与 🔐 权限同语义）。
           const r = await performSetAutoCompact({ projectName: { chatId: project.chatId }, on, evictLiveSessionsForChat });
           log.info('console', 'group-autocompact', { project: project.name, on });
-          return buildGroupSettingsCard(r.ok ? r.project : { ...project, autoCompact: on }, botProjectModelDefault(project.backend));
+          return projectSettingsCard(r.ok ? r.project : { ...project, autoCompact: on }, 'group');
         }
         return buildGroupSettingsCard({ name: '本群', kind: 'multi', autoCompact: on });
       });
@@ -3604,7 +3616,7 @@ export function createOrchestrator(
       if (!isAdmin(cfg, evt.operator?.openId ?? '')) return;
       patch(evt, async () => {
         const project = await getProjectByChatId(evt.chatId);
-        return buildGroupSettingsCard(project ?? { name: '本群', kind: 'multi' }, botProjectModelDefault(project?.backend));
+        return project ? projectSettingsCard(project, 'group') : buildGroupSettingsCard({ name: '本群', kind: 'multi' });
       });
     })
     .on(GS.modelDefault, ({ evt }) => {
@@ -3634,7 +3646,7 @@ export function createOrchestrator(
           await channel.send(evt.chatId, { markdown: `⚠️ ${result.reason}` }, { replyTo: evt.messageId });
           return;
         }
-        await sendManagedCard(channel, evt.chatId, buildGroupSettingsCard(result.project, botProjectModelDefault(result.project.backend))).catch((e) =>
+        await sendManagedCard(channel, evt.chatId, await projectSettingsCard(result.project, 'group')).catch((e) =>
           log.fail('console', e, { phase: 'group-model-default-result' }),
         );
       })();
@@ -3742,7 +3754,7 @@ export function createOrchestrator(
       if (!dmAdmin(evt.operator?.openId)) return;
       patch(evt, async () => {
         const p = await getProjectByRef(projectRefFromCard(value));
-        return p ? buildProjectSettingsCard(p, backendDisplayName(p.backend), undefined, botProjectModelDefault(p.backend)) : renderProjectList();
+        return p ? await projectSettingsCard(p, 'dm') : renderProjectList();
       });
     })
     .on(DM.projectRename, ({ evt, value }) => {
@@ -3760,7 +3772,7 @@ export function createOrchestrator(
       void (async () => {
         const result = await renameProject(ref, name);
         if (result.ok) {
-          await sendManagedCard(channel, evt.chatId, buildProjectSettingsCard(result.project, backendDisplayName(result.project.backend), '✅ 项目名已保存。', botProjectModelDefault(result.project.backend)));
+          await sendManagedCard(channel, evt.chatId, await projectSettingsCard(result.project, 'dm', '✅ 项目名已保存。'));
           return;
         }
         const project = await getProjectByRef(ref);
@@ -3786,7 +3798,7 @@ export function createOrchestrator(
       patch(evt, async () => {
         const r = await performSetNoMention({ projectName: ref, on });
         if (!r.ok) return buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
-        return buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend), undefined, botProjectModelDefault(r.project.backend));
+        return projectSettingsCard(r.project, 'dm');
       });
     })
     .on(DM.setAutoCompactDm, ({ evt, value }) => {
@@ -3800,7 +3812,7 @@ export function createOrchestrator(
         const r = await performSetAutoCompact({ projectName: ref, on, evictLiveSessionsForChat });
         if (!r.ok) return buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
         log.info('console', 'project-autocompact', { project: r.project.name, on });
-        return buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend), undefined, botProjectModelDefault(r.project.backend));
+        return projectSettingsCard(r.project, 'dm');
       });
     })
     // 🔐 权限：打开下拉表单子卡（管理员档 + 普通用户档 + 联网，选完提交）。
@@ -3828,7 +3840,7 @@ export function createOrchestrator(
         const r = await performSetPermissionMode({ projectName: ref, mode, guestMode, network, evictLiveSessionsForChat });
         if (!r.ok) return;
         log.info('console', 'permission', { project: r.project.name, mode, guestMode, network });
-        await sendManagedCard(channel, evt.chatId, buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend), undefined, botProjectModelDefault(r.project.backend))).catch((e) =>
+        await sendManagedCard(channel, evt.chatId, await projectSettingsCard(r.project, 'dm')).catch((e) =>
           log.fail('console', e, { phase: 'permission-result' }),
         );
       })();
@@ -3866,7 +3878,7 @@ export function createOrchestrator(
         await sendManagedCard(
           channel,
           evt.chatId,
-          buildProjectSettingsCard(fresh, backendDisplayName(fresh.backend), notice, botProjectModelDefault(fresh.backend)),
+          await projectSettingsCard(fresh, 'dm', notice),
         ).catch((e) => log.fail('console', e, { phase: 'model-default-result' }));
       })();
     });

@@ -1518,6 +1518,7 @@ export function buildCompletionReminderCustomCard(cfg: AppConfig): CardObject {
 export function buildGroupSettingsCard(
   project: Pick<Project, 'name' | 'kind' | 'noMention' | 'origin' | 'autoCompact' | 'defaultModel' | 'defaultEffort'>,
   botDefault?: ProjectModelDefault,
+  models: ModelInfo[] = [],
 ): CardObject {
   const kind = project.kind ?? 'multi';
   const noMention = project.noMention ?? defaultNoMention(project);
@@ -1544,7 +1545,7 @@ export function buildGroupSettingsCard(
       hr(),
       md('🤖 默认模型 / 推理强度'),
       actions([button('设置默认模型', { a: GS.modelDefault }, 'primary')]),
-      note(`当前 ${modelDefaultSummary(project, botDefault)}　·　新话题的起始模型 / 推理强度（话题内 \`/model\` 可临时改）。`),
+      note(`当前 ${modelDefaultSummary(project, botDefault, models)}　·　新话题的起始模型 / 推理强度（话题内 \`/model\` 可临时改）。`),
     ],
     { header: { title: '⚙️ 群设置', template: 'blue' } },
   );
@@ -1714,12 +1715,14 @@ function projectCardValue(project: ProjectCardIdentity): { n: string; c: string 
  * 显示项目指定的模型，或它从机器人继承的默认值。
  * @param p 项目保存的模型设置。
  * @param botDefault 当前机器人在该后端上的默认值。
+ * @param models 项目后端的模型目录。
  */
-export function modelDefaultSummary(p: Pick<Project, 'defaultModel' | 'defaultEffort'>, botDefault?: ProjectModelDefault): string {
+export function modelDefaultSummary(p: Pick<Project, 'defaultModel' | 'defaultEffort'>, botDefault?: ProjectModelDefault, models: ModelInfo[] = []): string {
   const model = p.defaultModel ?? botDefault?.model;
   if (!model) return '跟随机器人默认（后端默认）';
   const effort = p.defaultModel ? p.defaultEffort : botDefault?.effort;
-  const detail = model + (effort ? ` · 强度 ${reasoningEffortLabel(effort)}` : '');
+  const displayName = models.find((item) => !item.hidden && item.id === model)?.displayName ?? model;
+  const detail = displayName + (effort ? ` · 强度 ${reasoningEffortLabel(effort)}` : '');
   return p.defaultModel ? detail : `跟随机器人默认（${detail}）`;
 }
 
@@ -1859,6 +1862,7 @@ export function buildProjectSettingsCard(
   backendName?: string,
   notice?: string,
   botDefault?: ProjectModelDefault,
+  models: ModelInfo[] = [],
 ): CardObject {
   const kind = project.kind ?? 'multi';
   const noMention = project.noMention ?? defaultNoMention(project);
@@ -1898,7 +1902,7 @@ export function buildProjectSettingsCard(
       hr(),
       md('🤖 默认模型 / 推理强度'),
       actions([button('设置默认模型', { a: DM.modelDefault, ...projectCardValue(project) }, 'primary')]),
-      note(`当前 ${modelDefaultSummary(project, botDefault)}　·　新话题的起始模型 / 推理强度（话题内 \`/model\` 可临时改）。`),
+      note(`当前 ${modelDefaultSummary(project, botDefault, models)}　·　新话题的起始模型 / 推理强度（话题内 \`/model\` 可临时改）。`),
       hr(),
       actions([button('🛡 响应白名单', { a: DM.allowlist, ...projectCardValue(project) }, 'primary')]),
       note('设置谁能让我在本群响应 / 跑 codex（空 = 所有人）。'),

@@ -36,24 +36,23 @@ export function formatCompletionElapsed(elapsedMs: number): string {
 export function buildCompletionReminderContent(input: CompletionReminderPost): string {
   const task = compactSummary(input.summary);
   const elapsed = formatCompletionElapsed(input.elapsedMs);
-  const headline =
-    input.outcome === 'done'
-      ? ` ✅「${task}」已完成 · 用时 ${elapsed}`
-      : input.outcome === 'idle_timeout'
-        ? ` ⏱「${task}」响应超时 · 等待 ${elapsed}`
-        : ` ⚠️「${task}」执行失败 · 用时 ${elapsed}`;
-  const detail = input.cardUpdated
-    ? input.outcome === 'done'
-      ? '结果在上方卡片。'
-      : '详情在上方卡片。'
-    : '最终卡片更新失败，请查看上方流式内容或重新发起任务。';
+  const messageByOutcome = {
+    done: input.cardUpdated
+      ? ` ✅「${task}」搞定了，花了我 ${elapsed}。喏，结果在上面。`
+      : ` ✅「${task}」花了我 ${elapsed}，活儿已经做完了。卡片没刷上，先看上面的输出，省得再跑一遍。`,
+    error: input.cardUpdated
+      ? ` ⚠️「${task}」忙活了 ${elapsed}，这回碰壁了。报错在上面，先看看卡在哪儿，别急着重来。`
+      : ` ⚠️「${task}」试了 ${elapsed}，没跑成。卡片也没刷上，先看看上面的输出，兴许线索还在。`,
+    idle_timeout: input.cardUpdated
+      ? ` ⏱「${task}」等了 ${elapsed}，超时停下来了。先看看上面做到哪儿了，想接着做就说一声。`
+      : ` ⏱「${task}」等了 ${elapsed}，超时停了，卡片也没刷上。先看看上面已经发出来的内容，能接着做就省点力气。`,
+  };
 
   const content = [
     [
       { tag: 'at', user_id: input.requesterOpenId },
-      { tag: 'text', text: headline },
+      { tag: 'text', text: messageByOutcome[input.outcome] },
     ],
-    [{ tag: 'text', text: detail }],
   ];
   const footer = typeof input.successFooter === 'string' ? input.successFooter.trim() : '';
   if (input.outcome === 'done' && footer) {

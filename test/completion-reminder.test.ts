@@ -47,10 +47,9 @@ describe('completion reminder post', () => {
         cardUpdated: true,
       }),
     );
-    const [headline, detail] = content.zh_cn.content;
+    const [headline] = content.zh_cn.content;
     expect(headline[0]).toEqual({ tag: 'at', user_id: 'ou_requester' });
-    expect(headline[1].text).toContain('「检查 登录失败原因」已完成 · 用时 4 分 12 秒');
-    expect(detail[0].text).toBe('结果在上方卡片。');
+    expect(headline[1].text).toBe(' ✅「检查 登录失败原因」搞定了，花了我 4 分 12 秒。喏，结果在上面。');
     expect(JSON.stringify(content)).not.toContain('@ou_requester');
   });
 
@@ -64,8 +63,7 @@ describe('completion reminder post', () => {
         cardUpdated: true,
       }),
     );
-    expect(failed.zh_cn.content[0][1].text).toContain('执行失败');
-    expect(failed.zh_cn.content[1][0].text).toBe('详情在上方卡片。');
+    expect(failed.zh_cn.content[0][1].text).toBe(' ⚠️「修复构建」忙活了 9 秒，这回碰壁了。报错在上面，先看看卡在哪儿，别急着重来。');
 
     const timedOut = JSON.parse(
       buildCompletionReminderContent({
@@ -76,8 +74,7 @@ describe('completion reminder post', () => {
         cardUpdated: false,
       }),
     );
-    expect(timedOut.zh_cn.content[0][1].text).toContain('响应超时');
-    expect(timedOut.zh_cn.content[1][0].text).toContain('最终卡片更新失败');
+    expect(timedOut.zh_cn.content[0][1].text).toBe(' ⏱「长命令」等了 3 分 1 秒，超时停了，卡片也没刷上。先看看上面已经发出来的内容，能接着做就省点力气。');
   });
 
   it('formats long elapsed durations and truncates a noisy title', () => {
@@ -203,7 +200,7 @@ describe('completion reminder native reply orchestration', () => {
 
     expect(result).toBe('sent');
     expect(reply).toHaveBeenCalledOnce();
-    expect(reply.mock.calls[0]?.[0].data.content).toContain('最终卡片更新失败');
+    expect(reply.mock.calls[0]?.[0].data.content).toContain('活儿已经做完了。卡片没刷上');
   });
 
   it('absorbs delivery failure and still records at-most-once without mutating the terminal input', async () => {

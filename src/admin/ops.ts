@@ -340,6 +340,7 @@ export async function performSetCompletionReminder(opts: {
   await writePreferences((preferences) => {
     const current = getCompletionReminderConfig({ ...opts.cfg, preferences });
     preferences.completionReminder = {
+      ...preferences.completionReminder,
       mode: opts.mode,
       longTaskMinutes: opts.longTaskMinutes ?? current.longTaskMinutes,
     };

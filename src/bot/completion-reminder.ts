@@ -63,6 +63,7 @@ export async function sendCompletionReminderReply(
     elapsedMs,
     summary: input.summary,
     cardUpdated: input.cardUpdated,
+    successFooter: deps.cfg.preferences?.completionReminder?.successFooter,
   });
   try {
     await deps.channel.rawClient.im.v1.message.reply({

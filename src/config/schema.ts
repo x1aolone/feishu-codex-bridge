@@ -55,6 +55,9 @@ export interface CompletionReminderConfig {
   mode?: CompletionReminderMode;
   /** `long` 策略的耗时阈值（分钟）。默认 3，有效范围 1–1440。 */
   longTaskMinutes?: number;
+
+  /** 成功提醒末尾追加的文字。 */
+  successFooter?: string;
 }
 
 /** Fully-resolved completion-reminder preferences. */

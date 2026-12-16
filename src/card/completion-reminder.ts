@@ -9,6 +9,9 @@ export interface CompletionReminderPost {
   summary?: string;
   /** False when the terminal CardKit update exhausted its retries. */
   cardUpdated: boolean;
+
+  /** 成功提醒末尾追加的文字。 */
+  successFooter?: string;
 }
 
 /** Human-readable wall-clock duration, rounded down to whole seconds. */
@@ -45,16 +48,22 @@ export function buildCompletionReminderContent(input: CompletionReminderPost): s
       : '详情在上方卡片。'
     : '最终卡片更新失败，请查看上方流式内容或重新发起任务。';
 
+  const content = [
+    [
+      { tag: 'at', user_id: input.requesterOpenId },
+      { tag: 'text', text: headline },
+    ],
+    [{ tag: 'text', text: detail }],
+  ];
+  const footer = typeof input.successFooter === 'string' ? input.successFooter.trim() : '';
+  if (input.outcome === 'done' && footer) {
+    content.push([{ tag: 'text', text: footer }]);
+  }
+
   return JSON.stringify({
     zh_cn: {
       title: '',
-      content: [
-        [
-          { tag: 'at', user_id: input.requesterOpenId },
-          { tag: 'text', text: headline },
-        ],
-        [{ tag: 'text', text: detail }],
-      ],
+      content,
     },
   });
 }

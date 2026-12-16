@@ -11,6 +11,7 @@ import {
   secretKeyForApp,
   type AppConfig,
   type CompletionReminderMode,
+  type ProjectModelDefault,
   type ResolvedCompletionReminderConfig,
 } from '../config/schema';
 import {
@@ -120,7 +121,9 @@ export interface AdminService {
   setAutoCompact(botId: string, projectName: ProjectRef, on: boolean): Promise<void>;
   listProjectModels(botId: string, project: ProjectRef): Promise<ModelInfo[] | undefined>;
   listProjectMembers(botId: string, project: ProjectRef): Promise<{ openId: string; name: string }[] | undefined>;
-  setModelDefault(botId: string, project: ProjectRef, model: string, effort?: ReasoningEffort): Promise<void>;
+  setModelDefault(botId: string, project: ProjectRef, model: string | null, effort?: ReasoningEffort): Promise<void>;
+  listBackendModels(backend: string): Promise<ModelInfo[] | undefined>;
+  setBotProjectModelDefault(botId: string, backend: string, model: string | null, effort?: ReasoningEffort): Promise<void>;
   setAllowedUser(botId: string, project: ProjectRef, openId: string, allowed: boolean): Promise<void>;
   renameProject(botId: string, project: ProjectRef, name: string): Promise<void>;
   /** 🔔 每 bot 的普通任务结束提醒（写）；经 bot 进程落盘并热更新 LIVE cfg。 */
@@ -279,6 +282,8 @@ export interface AdminBot {
   connection?: string;
   /** 每 bot 的普通任务结束提醒 effective 配置（缺省 = failures / 3 分钟）。 */
   completionReminder: ResolvedCompletionReminderConfig;
+  /** 该机器人的新话题默认模型，按后端 ID 索引。 */
+  projectModelDefaults?: Partial<Record<string, ProjectModelDefault>>;
 }
 
 /** daemon 进程内的实时运行状态（注入 {@link AdminServiceDeps.liveStatus}）。 */
@@ -542,13 +547,14 @@ export function createAdminService(deps: AdminServiceDeps = {}): AdminService {
     return live ?? lockFileRunState(botId);
   }
 
-  /** config 损坏/缺失不能拖垮整个 /api/state；按 schema 的安全默认值降级。 */
-  async function completionReminderFor(botId: string): Promise<ResolvedCompletionReminderConfig> {
-    try {
-      return getCompletionReminderConfig((await loadConfig(botPaths(botId).configFile)) as AppConfig);
-    } catch {
-      return getCompletionReminderConfig({} as AppConfig);
-    }
+  /**
+   * 获取后端当前允许选择的模型。
+   * @param id 已登记的后端 ID。
+   */
+  async function listBackendModels(id: string): Promise<ModelInfo[] | undefined> {
+    if (!backendIds().includes(id)) return undefined;
+    const models = await createBackend(id).listModels();
+    return models.filter((model) => !model.hidden);
   }
 
   function executeWrite(botId: string, action: string, op: AdminWriteOp): Promise<void> {
@@ -570,7 +576,9 @@ export function createAdminService(deps: AdminServiceDeps = {}): AdminService {
       const configured = reg.bots.some((b) => b.active !== undefined);
       const out: AdminBot[] = [];
       for (const b of reg.bots) {
-        const [run, completionReminder] = await Promise.all([runState(b.appId), completionReminderFor(b.appId)]);
+        // 配置缺失时，状态接口仍返回该机器人与其余项目。
+        const config = loadConfig(botPaths(b.appId).configFile).catch(() => ({} as Partial<AppConfig>));
+        const [run, cfg] = await Promise.all([runState(b.appId), config]);
         out.push({
           name: b.name,
           appId: b.appId,
@@ -583,7 +591,8 @@ export function createAdminService(deps: AdminServiceDeps = {}): AdminService {
           pid: run.pid,
           startedAt: run.startedAt,
           connection: run.connection,
-          completionReminder,
+          completionReminder: getCompletionReminderConfig(cfg as AppConfig),
+          projectModelDefaults: cfg.preferences?.projectModelDefaults,
         });
       }
       return out;
@@ -627,8 +636,13 @@ export function createAdminService(deps: AdminServiceDeps = {}): AdminService {
       const project = await readRegisteredProject(botId, ref);
       if (!project) return undefined;
       const id = project.backend ?? await effectiveDefaultBackend();
-      const models = await createBackend(id).listModels();
-      return models.filter((model) => !model.hidden);
+      return listBackendModels(id);
+    },
+
+    listBackendModels,
+
+    async setBotProjectModelDefault(botId, backend, model, effort) {
+      await executeWrite(botId, '🤖 设置机器人默认模型', { kind: 'setBotProjectModelDefault', backend, model, effort });
     },
 
     async listProjectMembers(botId, ref) {

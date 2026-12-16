@@ -402,6 +402,33 @@ export function createWebServer(opts: WebServerOptions): WebServer {
       return;
     }
 
+    const botModelDefaultMatch = /^\/api\/bots\/([^/]+)\/project-model-default$/.exec(pathName);
+    if (req.method === 'POST' && botModelDefaultMatch) {
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        sendJson(res, 400, { error: 'bad_body', message: '请求体必须是 JSON' });
+        return;
+      }
+      if (typeof body.backend !== 'string' || (body.model !== null && typeof body.model !== 'string')) {
+        sendJson(res, 400, { error: 'invalid_input', message: '请选择项目后端和默认模型。' });
+        return;
+      }
+      try {
+        await opts.service.setBotProjectModelDefault(
+          decodeURIComponent(botModelDefaultMatch[1]!), body.backend, body.model,
+          typeof body.effort === 'string' ? body.effort as ReasoningEffort : undefined,
+        );
+        sendJson(res, 200, { ok: true });
+      } catch (err) {
+        if (err instanceof NotWiredYetError) sendJson(res, 501, { error: 'not_wired_yet', message: err.message });
+        else if (err instanceof AdminWriteError) sendJson(res, 409, { error: 'write_rejected', message: err.message });
+        else throw err;
+      }
+      return;
+    }
+
     // PATCH /api/bots/:appId { enabled } —— 多 bot 管理：切活跃集（bots.json 落盘）。
     const botMatch = /^\/api\/bots\/([^/]+)$/.exec(pathName);
     if (req.method === 'PATCH' && botMatch) {
@@ -456,6 +483,14 @@ export function createWebServer(opts: WebServerOptions): WebServer {
     // + installable + approxSizeMB + version + 当前全局默认。读路径，不需 daemon。
     if (req.method === 'GET' && pathName === '/api/backends') {
       sendJson(res, 200, await opts.service.listBackendCatalog());
+      return;
+    }
+
+    const backendModelsMatch = /^\/api\/backends\/([^/]+)\/models$/.exec(pathName);
+    if (req.method === 'GET' && backendModelsMatch) {
+      const models = await opts.service.listBackendModels(decodeURIComponent(backendModelsMatch[1]!));
+      if (!models) sendJson(res, 404, { error: 'backend_not_found', message: '未知的项目后端。' });
+      else sendJson(res, 200, models);
       return;
     }
 
@@ -551,8 +586,12 @@ export function createWebServer(opts: WebServerOptions): WebServer {
         } else if (action === 'auto-compact') {
           await opts.service.setAutoCompact(botId, project, body.on === true);
         } else if (action === 'model-default') {
+          if (body.model !== null && typeof body.model !== 'string') {
+            sendJson(res, 400, { error: 'invalid_input', message: '请选择默认模型或跟随机器人默认。' });
+            return;
+          }
           await opts.service.setModelDefault(
-            botId, project, typeof body.model === 'string' ? body.model : '',
+            botId, project, body.model,
             typeof body.effort === 'string' ? body.effort as ReasoningEffort : undefined,
           );
         } else if (action === 'allowlist') {

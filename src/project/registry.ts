@@ -57,9 +57,9 @@ export interface Project {
    * validateBackendSwitch）；只影响新话题——已有话题会话按 SessionRecord.backend
    * 仍走原后端. */
   backend?: string;
-  /** 本项目**新话题**的默认模型 id。优先级在 per-session `/model` 覆盖之下、后端自带
-   * 默认之上。跟项目 backend 走（创建时固定）；读取时经 {@link pickDefault} 对后端的
-   * **实时**模型列表校验——不在列表里（改了后端 / 模型下架）即忽略、回落后端 isDefault，
+  /** 本项目**新话题**的默认模型 id。优先级在 per-session `/model` 覆盖之下、机器人和后端默认之上。
+   * 跟项目 backend 走（创建时固定）；读取时经 {@link pickDefault} 对后端的
+   * **实时**模型列表校验，未设置或模型已不可用时按机器人默认和后端默认依序回落，
    * 所以默认值自愈、永不把坏 id 喂给 CLI。只影响新会话，不动进行中 / 已 resume 的会话。
    * 在 DM 项目设置卡（或群 /settings 镜像）里设；仅管理员可改。 */
   defaultModel?: string;

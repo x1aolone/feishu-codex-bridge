@@ -51,6 +51,7 @@ import {
   getShowToolCalls,
   getCommentsConfig,
   getCompletionReminderConfig,
+  INHERIT_PROJECT_MODEL,
   shouldShowCompletionReminderButton,
   isAdmin,
   isChatAllowed,
@@ -339,28 +340,27 @@ function asEffort(v: string | undefined): ReasoningEffort | undefined {
 }
 
 /**
- * Pick a NEW session's starting model + effort from a backend's LIVE model list.
- * A project default (`prefer`) wins ONLY when still valid against that live list —
- * its model must be present and non-hidden, and (to carry its effort) that model
- * must support the preferred effort. A stale / wrong-backend pref (a codex id on a
- * claude project, a delisted model, an effort the model dropped) is silently
- * ignored and we fall back to the backend's own default model + effort, so defaults
- * stay self-healing and the CLI is never handed a bad id. Module-level + exported
- * so the resolution stays unit-testable independent of the orchestrator.
+ * 从实时模型列表选择新会话的模型和强度。优先取项目设置，其次是机器人默认，最后是后端默认。
+ * @param models 当前项目后端的模型列表。
+ * @param prefer 项目自己指定的模型和强度。
+ * @param botDefault 当前机器人给该后端设置的默认值。
  */
 export function pickDefault(
   models: ModelInfo[],
   prefer?: { model?: string; effort?: ReasoningEffort },
+  botDefault?: { model?: string; effort?: ReasoningEffort },
 ): { model: string; effort: ReasoningEffort } {
-  const preferred = prefer?.model ? models.find((m) => m.id === prefer.model && !m.hidden) : undefined;
-  const def = preferred ?? models.find((m) => m.isDefault && !m.hidden) ?? models.find((m) => !m.hidden) ?? models[0];
-  // Carry the preferred effort onto the chosen model only if that model actually
-  // supports it — and only when WE kept the preferred model (a fallback model gets
-  // its own default, never an effort that was meant for a different model).
-  const supported = def?.supportedEfforts ?? [];
-  const effort =
-    preferred && prefer?.effort && supported.includes(prefer.effort) ? prefer.effort : (def?.defaultEffort ?? 'medium');
-  return { model: def?.id ?? 'gpt-5.5', effort };
+  for (const preference of [prefer, botDefault]) {
+    if (!preference?.model) continue;
+    const preferred = models.find((model) => model.id === preference.model && !model.hidden);
+    if (!preferred) continue;
+    // 强度仅交给支持该档位的已选模型。
+    const supported = preferred.supportedEfforts ?? [];
+    const effort = preference.effort && supported.includes(preference.effort) ? preference.effort : preferred.defaultEffort;
+    return { model: preferred.id, effort };
+  }
+  const model = models.find((item) => item.isDefault && !item.hidden) ?? models.find((item) => !item.hidden) ?? models[0];
+  return { model: model?.id ?? 'gpt-5.5', effort: model?.defaultEffort ?? 'medium' };
 }
 
 /**
@@ -700,6 +700,14 @@ export function createOrchestrator(
    * routed yet (status card, /usage, models prewarm, resume-picker pick) keep
    * using it directly — identical to the pre-registry behavior. */
   const backend = backendFor();
+
+  /**
+   * 读取项目在当前机器人中可继承的默认模型。
+   * @param backendId 项目指定的后端。
+   */
+  function botProjectModelDefault(backendId?: string) {
+    return cfg.preferences?.projectModelDefaults?.[backendId ?? backend.id];
+  }
   const sessionTitles = new SessionTitleCoordinator({ backendFor: (id) => backendFor(id) });
 
   /** Snapshot the selected backend's title policy when its native session is
@@ -1180,7 +1188,7 @@ export function createOrchestrator(
       return;
     }
     await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, async () => {
-      await sendManagedCard(channel, msg.chatId, buildGroupSettingsCard(project), msg.messageId);
+      await sendManagedCard(channel, msg.chatId, buildGroupSettingsCard(project, botProjectModelDefault(project.backend)), msg.messageId);
       log.info('card', 'group-settings', { project: project.name });
     });
   }
@@ -1496,7 +1504,7 @@ export function createOrchestrator(
           const defaults = pickDefault(await listModels(be), {
             model: project?.defaultModel,
             effort: project?.defaultEffort,
-          });
+          }, botProjectModelDefault(be.id));
           model ??= defaults.model;
           effort ??= defaults.effort;
           if (prior) await patchSession(sessionKey, { model, effort });
@@ -1761,7 +1769,7 @@ export function createOrchestrator(
         const { model, effort } = pickDefault(await listModels(be), {
           model: project?.defaultModel,
           effort: project?.defaultEffort,
-        });
+        }, botProjectModelDefault(be.id));
         const thread = await be.startThread({ cwd, model, effort, mode: perm.mode, network: perm.network, autoCompact: perm.autoCompact });
         tResolveDone = Date.now();
         return { thread, model, effort };
@@ -1885,7 +1893,7 @@ export function createOrchestrator(
         // Seed the /model card's "current" from the project default (when this
         // topic has no session record yet) so a fresh topic shows what it WILL
         // start on; pickDefault validates it against the live list.
-        const def = pickDefault(models, { model: project?.defaultModel, effort: project?.defaultEffort });
+        const def = pickDefault(models, { model: project?.defaultModel, effort: project?.defaultEffort }, botProjectModelDefault(be.id));
         // 记录里跨后端污染的 model id（旧版未路由的 /model 卡写入）不在本后端
         // 列表里——回落默认，别把坏值当 select 初值渲染。
         const recModel = rec?.model && models.some((m) => m.id === rec.model) ? rec.model : undefined;
@@ -3569,7 +3577,7 @@ export function createOrchestrator(
         if (project) {
           const r = await performSetNoMention({ projectName: { chatId: project.chatId }, on });
           log.info('console', 'group-nomention', { project: project.name, on });
-          return buildGroupSettingsCard(r.ok ? r.project : { ...project, noMention: on });
+          return buildGroupSettingsCard(r.ok ? r.project : { ...project, noMention: on }, botProjectModelDefault(project.backend));
         }
         return buildGroupSettingsCard({ name: '本群', kind: 'multi', noMention: on });
       });
@@ -3584,7 +3592,7 @@ export function createOrchestrator(
           // 消息重绑生效——与 🔐 权限同语义）。
           const r = await performSetAutoCompact({ projectName: { chatId: project.chatId }, on, evictLiveSessionsForChat });
           log.info('console', 'group-autocompact', { project: project.name, on });
-          return buildGroupSettingsCard(r.ok ? r.project : { ...project, autoCompact: on });
+          return buildGroupSettingsCard(r.ok ? r.project : { ...project, autoCompact: on }, botProjectModelDefault(project.backend));
         }
         return buildGroupSettingsCard({ name: '本群', kind: 'multi', autoCompact: on });
       });
@@ -3596,7 +3604,7 @@ export function createOrchestrator(
       if (!isAdmin(cfg, evt.operator?.openId ?? '')) return;
       patch(evt, async () => {
         const project = await getProjectByChatId(evt.chatId);
-        return buildGroupSettingsCard(project ?? { name: '本群', kind: 'multi' });
+        return buildGroupSettingsCard(project ?? { name: '本群', kind: 'multi' }, botProjectModelDefault(project?.backend));
       });
     })
     .on(GS.modelDefault, ({ evt }) => {
@@ -3605,7 +3613,7 @@ export function createOrchestrator(
         const project = await getProjectByChatId(evt.chatId);
         if (!project) return buildGroupSettingsCard({ name: '本群', kind: 'multi' });
         const models = await listModels(backendFor(project.backend));
-        return buildModelDefaultCard(project, models, 'group');
+        return buildModelDefaultCard(project, models, 'group', undefined, botProjectModelDefault(project.backend));
       });
     })
     .on(GS.modelDefaultSubmit, ({ evt, formValue }) => {
@@ -3616,14 +3624,17 @@ export function createOrchestrator(
         const project = await getProjectByChatId(evt.chatId);
         if (!project) return;
         const result = await performSetModelDefault({
-          projectName: { chatId: project.chatId }, model: modelId ?? '', effort: effortRaw, backendFor,
+          projectName: { chatId: project.chatId },
+          model: modelId === INHERIT_PROJECT_MODEL ? null : modelId ?? '',
+          effort: effortRaw,
+          backendFor,
         });
         if (result.ok) log.info('console', 'group-model-default', { project: result.project.name, model: result.project.defaultModel, effort: result.project.defaultEffort });
         if (!result.ok) {
           await channel.send(evt.chatId, { markdown: `⚠️ ${result.reason}` }, { replyTo: evt.messageId });
           return;
         }
-        await sendManagedCard(channel, evt.chatId, buildGroupSettingsCard(result.project)).catch((e) =>
+        await sendManagedCard(channel, evt.chatId, buildGroupSettingsCard(result.project, botProjectModelDefault(result.project.backend))).catch((e) =>
           log.fail('console', e, { phase: 'group-model-default-result' }),
         );
       })();
@@ -3731,7 +3742,7 @@ export function createOrchestrator(
       if (!dmAdmin(evt.operator?.openId)) return;
       patch(evt, async () => {
         const p = await getProjectByRef(projectRefFromCard(value));
-        return p ? buildProjectSettingsCard(p, backendDisplayName(p.backend)) : renderProjectList();
+        return p ? buildProjectSettingsCard(p, backendDisplayName(p.backend), undefined, botProjectModelDefault(p.backend)) : renderProjectList();
       });
     })
     .on(DM.projectRename, ({ evt, value }) => {
@@ -3749,7 +3760,7 @@ export function createOrchestrator(
       void (async () => {
         const result = await renameProject(ref, name);
         if (result.ok) {
-          await sendManagedCard(channel, evt.chatId, buildProjectSettingsCard(result.project, backendDisplayName(result.project.backend), '✅ 项目名已保存。'));
+          await sendManagedCard(channel, evt.chatId, buildProjectSettingsCard(result.project, backendDisplayName(result.project.backend), '✅ 项目名已保存。', botProjectModelDefault(result.project.backend)));
           return;
         }
         const project = await getProjectByRef(ref);
@@ -3775,7 +3786,7 @@ export function createOrchestrator(
       patch(evt, async () => {
         const r = await performSetNoMention({ projectName: ref, on });
         if (!r.ok) return buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
-        return buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend));
+        return buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend), undefined, botProjectModelDefault(r.project.backend));
       });
     })
     .on(DM.setAutoCompactDm, ({ evt, value }) => {
@@ -3789,7 +3800,7 @@ export function createOrchestrator(
         const r = await performSetAutoCompact({ projectName: ref, on, evictLiveSessionsForChat });
         if (!r.ok) return buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
         log.info('console', 'project-autocompact', { project: r.project.name, on });
-        return buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend));
+        return buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend), undefined, botProjectModelDefault(r.project.backend));
       });
     })
     // 🔐 权限：打开下拉表单子卡（管理员档 + 普通用户档 + 联网，选完提交）。
@@ -3817,7 +3828,7 @@ export function createOrchestrator(
         const r = await performSetPermissionMode({ projectName: ref, mode, guestMode, network, evictLiveSessionsForChat });
         if (!r.ok) return;
         log.info('console', 'permission', { project: r.project.name, mode, guestMode, network });
-        await sendManagedCard(channel, evt.chatId, buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend))).catch((e) =>
+        await sendManagedCard(channel, evt.chatId, buildProjectSettingsCard(r.project, backendDisplayName(r.project.backend), undefined, botProjectModelDefault(r.project.backend))).catch((e) =>
           log.fail('console', e, { phase: 'permission-result' }),
         );
       })();
@@ -3830,7 +3841,7 @@ export function createOrchestrator(
         const p = await getProjectByRef(ref);
         if (!p) return buildDmMenuCard({ webConsoleUrl: webConsoleUrl(), version: bridgeVersion() });
         const models = await listModels(backendFor(p.backend));
-        return buildModelDefaultCard(p, models, 'dm');
+        return buildModelDefaultCard(p, models, 'dm', undefined, botProjectModelDefault(p.backend));
       });
     })
     // 提交默认模型表单：对该后端**实时**模型列表校验所选 model（不在列表 / 已下架即拒、
@@ -3843,9 +3854,11 @@ export function createOrchestrator(
       const modelId = selectValue(formValue, 'model');
       const effortRaw = asEffort(selectValue(formValue, 'effort'));
       void (async () => {
-        const result = await performSetModelDefault({ projectName: ref, model: modelId ?? '', effort: effortRaw, backendFor });
+        const result = await performSetModelDefault({
+          projectName: ref, model: modelId === INHERIT_PROJECT_MODEL ? null : modelId ?? '', effort: effortRaw, backendFor,
+        });
         const notice = result.ok
-          ? `✅ 默认模型已保存，新话题生效。`
+          ? '✅ 默认模型已保存，新话题生效。'
           : `⚠️ ${result.reason}`;
         const fresh = result.ok ? result.project : await getProjectByRef(ref);
         if (!fresh) return;
@@ -3853,7 +3866,7 @@ export function createOrchestrator(
         await sendManagedCard(
           channel,
           evt.chatId,
-          buildProjectSettingsCard(fresh, backendDisplayName(fresh.backend), notice),
+          buildProjectSettingsCard(fresh, backendDisplayName(fresh.backend), notice, botProjectModelDefault(fresh.backend)),
         ).catch((e) => log.fail('console', e, { phase: 'model-default-result' }));
       })();
     });

@@ -9,11 +9,13 @@ import {
   getSessionTitleConfig,
   getSessionTitleEfforts,
   getShowToolCalls,
+  INHERIT_PROJECT_MODEL,
   resolveOwner,
   RUN_IDLE_TIMEOUT_MAX_SEC,
   RUN_IDLE_TIMEOUT_MIN_SEC,
   summarizeSessionTitles,
   type AppConfig,
+  type ProjectModelDefault,
   type SessionTitleAiConfig,
 } from '../config/schema';
 import { defaultNoMention, effectiveGuestMode, effectiveMode, type Project } from '../project/registry';
@@ -1515,6 +1517,7 @@ export function buildCompletionReminderCustomCard(cfg: AppConfig): CardObject {
  */
 export function buildGroupSettingsCard(
   project: Pick<Project, 'name' | 'kind' | 'noMention' | 'origin' | 'autoCompact' | 'defaultModel' | 'defaultEffort'>,
+  botDefault?: ProjectModelDefault,
 ): CardObject {
   const kind = project.kind ?? 'multi';
   const noMention = project.noMention ?? defaultNoMention(project);
@@ -1541,7 +1544,7 @@ export function buildGroupSettingsCard(
       hr(),
       md('🤖 默认模型 / 推理强度'),
       actions([button('设置默认模型', { a: GS.modelDefault }, 'primary')]),
-      note(`当前 ${modelDefaultSummary(project)}　·　新话题的起始模型 / 推理强度（话题内 \`/model\` 可临时改）。`),
+      note(`当前 ${modelDefaultSummary(project, botDefault)}　·　新话题的起始模型 / 推理强度（话题内 \`/model\` 可临时改）。`),
     ],
     { header: { title: '⚙️ 群设置', template: 'blue' } },
   );
@@ -1707,12 +1710,17 @@ function projectCardValue(project: ProjectCardIdentity): { n: string; c: string 
   return { n: project.name, c: project.chatId ?? '' };
 }
 
-/** One-line summary of a project's default model/effort, for the settings cards.
- * Sync (no model list) — shows the raw stored id (e.g. `gpt-5.5`) or「后端默认」. */
-export function modelDefaultSummary(p: Pick<Project, 'defaultModel' | 'defaultEffort'>): string {
-  if (!p.defaultModel) return '后端默认（未设）';
-  const eff = p.defaultEffort ? ` · 强度 ${reasoningEffortLabel(p.defaultEffort)}` : '';
-  return `${p.defaultModel}${eff}`;
+/**
+ * 显示项目指定的模型，或它从机器人继承的默认值。
+ * @param p 项目保存的模型设置。
+ * @param botDefault 当前机器人在该后端上的默认值。
+ */
+export function modelDefaultSummary(p: Pick<Project, 'defaultModel' | 'defaultEffort'>, botDefault?: ProjectModelDefault): string {
+  const model = p.defaultModel ?? botDefault?.model;
+  if (!model) return '跟随机器人默认（后端默认）';
+  const effort = p.defaultModel ? p.defaultEffort : botDefault?.effort;
+  const detail = model + (effort ? ` · 强度 ${reasoningEffortLabel(effort)}` : '');
+  return p.defaultModel ? detail : `跟随机器人默认（${detail}）`;
 }
 
 /**
@@ -1721,7 +1729,7 @@ export function modelDefaultSummary(p: Pick<Project, 'defaultModel' | 'defaultEf
  * 用 selectMenu 表单（选完提交、不用即时按钮，规避 select 锁卡）。两个入口共用本卡，用
  * `ctx` 决定提交 / 返回的 action（dm = DM 项目设置卡；group = 群 /settings 卡）。
  *
- * 自适应（对齐 /model 卡的诚实体验）：只在有多个可见模型时给模型下拉；effort 下拉只在
+ * 自适应（对齐 /model 卡的诚实体验）：模型下拉包含继承选项；effort 下拉只在
  * 该后端**至少一个模型**支持 effort 时出现（claude 这类不调强度的后端不显示假档）。effort
  * 选项取所有可见模型 supportedEfforts 的并集——提交时再按所选模型校验收窄。`models` 由
  * 调用方按项目 backend 实时拉取后传入。
@@ -1731,16 +1739,18 @@ export function buildModelDefaultCard(
   models: ModelInfo[],
   ctx: 'dm' | 'group',
   notice?: string,
+  botDefault?: ProjectModelDefault,
 ): CardObject {
   const visible = models.filter((m) => !m.hidden);
-  // current effective default: explicit project default (if still valid) else backend isDefault
+  // 当前展示优先使用可用的项目指定值，再使用可用的机器人默认值。
   const explicit = p.defaultModel ? visible.find((m) => m.id === p.defaultModel) : undefined;
-  const curModel = explicit ?? visible.find((m) => m.isDefault) ?? visible[0];
+  const inherited = botDefault ? visible.find((m) => m.id === botDefault.model) : undefined;
+  const curModel = explicit ?? inherited ?? visible.find((m) => m.isDefault) ?? visible[0];
   const curEfforts = curModel?.supportedEfforts ?? [];
-  const curEffort =
-    explicit && p.defaultEffort && curEfforts.includes(p.defaultEffort) ? p.defaultEffort : curModel?.defaultEffort;
+  const preferredEffort = explicit ? p.defaultEffort : inherited ? botDefault?.effort : undefined;
+  const curEffort = preferredEffort && curEfforts.includes(preferredEffort) ? preferredEffort : curModel?.defaultEffort;
   const unionEfforts = EFFORT_ORDER.filter((e) => visible.some((m) => (m.supportedEfforts ?? []).includes(e)));
-  const canPickModel = visible.length > 1;
+  const canPickModel = visible.length > 1 || unionEfforts.length > 0 || Boolean(p.defaultModel);
   const canPickEffort = unionEfforts.length > 0;
 
   const submit = ctx === 'dm' ? { a: DM.modelDefaultSubmit, ...projectCardValue(p) } : { a: GS.modelDefaultSubmit };
@@ -1751,11 +1761,11 @@ export function buildModelDefaultCard(
     md(`**🤖 默认模型 / 推理强度** · ${p.name}`),
     note(
       '本项目**新话题**的起始模型与推理强度。进行中 / 已恢复的会话不受影响；话题内随时可用 ' +
-        '`/model` 临时改。未设时用后端自带默认。',
+        '`/model` 临时改。选择「跟随机器人默认」时，使用该机器人设置的模型和强度。',
     ),
   ];
 
-  if (!canPickModel && !canPickEffort) {
+  if (!canPickModel) {
     return card(
       [
         ...head,
@@ -1768,18 +1778,18 @@ export function buildModelDefaultCard(
     );
   }
 
-  const formEls: CardElement[] = [];
-  if (canPickModel) {
-    formEls.push(
-      md('🤖 **默认模型**'),
-      selectMenu({
-        name: 'model',
-        placeholder: '选择默认模型',
-        options: visible.map((m) => ({ label: m.displayName, value: m.id })),
-        initial: curModel?.id,
-      }),
-    );
-  }
+  const formEls: CardElement[] = [
+    md('🤖 **默认模型**'),
+    selectMenu({
+      name: 'model',
+      placeholder: '选择默认模型',
+      options: [
+        { label: '跟随机器人默认', value: INHERIT_PROJECT_MODEL },
+        ...visible.map((m) => ({ label: m.displayName, value: m.id })),
+      ],
+      initial: explicit?.id ?? INHERIT_PROJECT_MODEL,
+    }),
+  ];
   if (canPickEffort) {
     formEls.push(
       md('🧠 **默认推理强度**'),
@@ -1797,11 +1807,8 @@ export function buildModelDefaultCard(
     [
       ...head,
       hr(),
-      // single-model backend (effort-only form): name the locked model so the lone
-      // effort dropdown isn't confusing.
-      ...(canPickModel ? [] : [md(`默认模型：**${curModel?.displayName ?? '后端默认'}**（该后端仅一个模型）`)]),
       form('model_default', formEls),
-      ...(canPickModel && !canPickEffort
+      ...(!canPickEffort
         ? [note('该后端不调节推理强度（思考由模型自动调度，无 effort 档）。')]
         : []),
       note('保存只影响之后新建的话题，不会打断正在进行的会话。'),
@@ -1851,6 +1858,7 @@ export function buildProjectSettingsCard(
   >,
   backendName?: string,
   notice?: string,
+  botDefault?: ProjectModelDefault,
 ): CardObject {
   const kind = project.kind ?? 'multi';
   const noMention = project.noMention ?? defaultNoMention(project);
@@ -1890,7 +1898,7 @@ export function buildProjectSettingsCard(
       hr(),
       md('🤖 默认模型 / 推理强度'),
       actions([button('设置默认模型', { a: DM.modelDefault, ...projectCardValue(project) }, 'primary')]),
-      note(`当前 ${modelDefaultSummary(project)}　·　新话题的起始模型 / 推理强度（话题内 \`/model\` 可临时改）。`),
+      note(`当前 ${modelDefaultSummary(project, botDefault)}　·　新话题的起始模型 / 推理强度（话题内 \`/model\` 可临时改）。`),
       hr(),
       actions([button('🛡 响应白名单', { a: DM.allowlist, ...projectCardValue(project) }, 'primary')]),
       note('设置谁能让我在本群响应 / 跑 codex（空 = 所有人）。'),

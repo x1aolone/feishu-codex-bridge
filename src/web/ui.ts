@@ -41,10 +41,19 @@ export const UI_PURE_JS = `
 
   /**
    * @param p 项目快照中保存的默认模型和强度。
+   * @param defaults 该机器人的各后端默认模型。
    */
-  function projectModelSummary(p) {
-    if (!p.defaultModel) return '后端默认';
-    return p.defaultModel + (p.defaultEffort ? ' · 强度 ' + projectEffortLabel(p.defaultEffort) : '');
+  function projectModelSummary(p, defaults) {
+    if (p.defaultModel) return configuredModelSummary({ model: p.defaultModel, effort: p.defaultEffort });
+    return '跟随机器人默认（' + configuredModelSummary(defaults && defaults[p.backend]) + '）';
+  }
+
+  /**
+   * @param preference 已保存的模型和可选推理强度。
+   */
+  function configuredModelSummary(preference) {
+    if (!preference || !preference.model) return '后端默认';
+    return preference.model + (preference.effort ? ' · 强度 ' + projectEffortLabel(preference.effort) : '');
   }
 
   function eventDiagnosisView(d) {
@@ -639,8 +648,8 @@ export const UI_HTML = `<!doctype html>
   .drawer.open { right: 0; }
   .drawer-mask.open { display: block; }
   .drawer h3 { margin: 0 0 4px; font-size: 16px; }
-  .drawer .project-editor { display: grid; gap: 8px; margin-top: 8px; }
-  .drawer .project-editor input, .drawer .project-editor select {
+  .project-editor { display: grid; gap: 8px; margin-top: 8px; }
+  .project-editor input, .project-editor select {
     width: 100%; min-width: 0; box-sizing: border-box; padding: 8px;
     color: inherit; background: var(--bg-2); border: 1px solid var(--border-2); border-radius: 6px;
   }
@@ -838,6 +847,7 @@ ${UI_PURE_JS}
   var updateInFlight = false; // 「升级并重启」in-flight：禁用按钮防重复点击（并发触发会绕过服务端更新锁的窄窗），并驱动轮询结果
   var drawerProject = null;  // 抽屉里打开的机器人和项目标识
   var drawerEditing = false; // 编辑时保留表单，避免状态轮询重建控件
+  var botModelEditor = null; // 机器人默认模型编辑器，跨状态刷新复用表单
   var diagBotId = null;      // diag 属于哪个 bot（防串台）
   var bkDetailId = null;     // 后端 Agent 详情视图当前展开的后端 id（null=列表）
 
@@ -1038,8 +1048,9 @@ ${UI_PURE_JS}
       // 当前可见页重渲。但体检/日志页不跟 5s 轮询重渲：体检是按「重新检测」才刷的快照
       // （否则整页闪、还白拉一次体检），日志有自己的 SSE（重渲会断流重连）。其余页(总览/
       // 机器人/后端)要跟着活数据走，照常重渲。
-      var tab = parseRoute(location.hash).tab;
-      if (tab !== 'doctor' && tab !== 'logs') renderRoute();
+      var route = parseRoute(location.hash);
+      if (route.tab === 'bot' && botModelEditor && route.botId === botModelEditor.botId && botModelEditor.form.isConnected) return;
+      if (route.tab !== 'doctor' && route.tab !== 'logs') renderRoute();
     }).catch(function () { /* 下个周期重试 */ });
   }
   function loadDaemon() {
@@ -2154,6 +2165,7 @@ ${UI_PURE_JS}
     // 切回来时若 diag 仍属本 bot，直接重渲。
     if (diag && diagBotId === botId) renderDiagnosis(diagBody);
 
+    renderBotProjectModelDefaults(left, b);
     // 📁 项目列表
     var projCard = el('div', 'card');
     var ph = el('h2'); ph.appendChild(document.createTextNode('📁 项目列表 '));
@@ -2375,7 +2387,7 @@ ${UI_PURE_JS}
       if (p.origin === 'joined') meta.appendChild(el('span', 'tag', '🔗 已加入'));
       meta.appendChild(el('span', 'tag ' + (p.mode === 'full' ? 'orange' : 'green'), '🔐 ' + permissionSummary(p)));
       meta.appendChild(el('span', 'tag blue', '🧠 ' + p.backend));
-      meta.appendChild(el('span', 'tag', '🤖 默认模型 ' + projectModelSummary(p)));
+      meta.appendChild(el('span', 'tag', '🤖 默认模型 ' + projectModelSummary(p, b.projectModelDefaults)));
       meta.appendChild(el('span', 'tag', '🧵 ' + p.sessionCount + ' 话题'));
       meta.appendChild(el('span', 'tag', '✋ 免@：' + (p.noMention ? '开' : '关')));
       item.appendChild(meta);
@@ -2498,33 +2510,32 @@ ${UI_PURE_JS}
     return select;
   }
 
-  function renderProjectModels(section, p) {
-    var editor = projectEditorForm(section, p, 'model-default', '保存默认模型', function () {
-      return { model: model.value, effort: effort && !effort.disabled ? effort.value : undefined };
-    });
-    var model, effort;
+  function mountDefaultModelFields(editor, modelsPromise, preference, fallbackLabel) {
+    var model = projectSelect('默认模型', [{ label: fallbackLabel, value: '' }]);
+    var effort = projectSelect('推理强度', []);
+    effort.hidden = effort.disabled = true;
     var status = el('div', 'note', '正在读取后端模型…');
-    editor.form.appendChild(status);
-    editor.form.appendChild(editor.controls);
-    editor.save.disabled = true;
-    readProjectOptions(p, 'models').then(function (models) {
+    editor.form.insertBefore(status, editor.controls);
+    editor.form.insertBefore(model, editor.controls);
+    editor.form.insertBefore(effort, editor.controls);
+    editor.save.disabled = model.disabled = true;
+    modelsPromise.then(function (models) {
       if (!editor.form.isConnected) return;
-      if (!models.length) { status.textContent = '当前后端没有可选模型。'; return; }
-      var selected = models.find(function (m) { return m.id === p.defaultModel; });
-      var current = selected || models.find(function (m) { return m.isDefault; }) || models[0];
-      if (models.length === 1 && !current.supportedEfforts.length) {
-        status.textContent = '当前后端只有模型 ' + current.displayName + '，无需设置默认。';
-        return;
+      if (!models.length) status.textContent = '当前后端没有可选模型，可保存默认选项。';
+      else status.remove();
+      models.forEach(function (item) {
+        var option = el('option', null, item.displayName);
+        option.value = item.id;
+        model.appendChild(option);
+      });
+      if (preference && models.some(function (item) { return item.id === preference.model; })) model.value = preference.model;
+      else if (preference && preference.model) {
+        status.textContent = '原模型已不可选，可换一个或恢复默认。';
+        editor.form.insertBefore(status, model);
       }
-      status.remove();
-      model = projectSelect('默认模型', models.map(function (m) { return { label: m.displayName, value: m.id }; }));
-      effort = projectSelect('推理强度', []);
-      model.value = current.id;
-      editor.form.insertBefore(model, editor.controls);
-      editor.form.insertBefore(effort, editor.controls);
       function syncEffort(preferred) {
-        var row = models.find(function (m) { return m.id === model.value; });
-        var values = row.supportedEfforts;
+        var row = models.find(function (item) { return item.id === model.value; });
+        var values = row ? row.supportedEfforts : [];
         var options = projectSelect('推理强度', values.map(function (value) {
           return { label: '推理强度：' + projectEffortLabel(value), value: value };
         }));
@@ -2534,9 +2545,84 @@ ${UI_PURE_JS}
         if (values.length) effort.value = values.includes(preferred) ? preferred : row.defaultEffort;
       }
       model.onchange = function () { syncEffort(); };
-      syncEffort(selected && p.defaultEffort);
-      editor.save.disabled = false;
+      syncEffort(preference && preference.effort);
+      editor.save.disabled = model.disabled = false;
     }).catch(function (err) { status.textContent = err.message; });
+    return function () {
+      return { model: model.value || null, effort: !effort.disabled ? effort.value : undefined };
+    };
+  }
+
+  function renderProjectModels(section, p) {
+    var editor = projectEditorForm(section, p, 'model-default', '保存默认模型', function () {
+      return getValue();
+    });
+    var bot = botOf(drawerProject.botId);
+    var inherited = bot.projectModelDefaults && bot.projectModelDefaults[p.backend];
+    var preference = p.defaultModel ? { model: p.defaultModel, effort: p.defaultEffort } : undefined;
+    editor.form.appendChild(editor.controls);
+    var getValue = mountDefaultModelFields(editor, readProjectOptions(p, 'models'), preference,
+      '跟随机器人默认（' + configuredModelSummary(inherited) + '）');
+  }
+
+  function renderBotProjectModelDefaults(root, b) {
+    var section = el('div', 'card');
+    section.appendChild(el('h2', null, '🤖 机器人默认模型'));
+    section.appendChild(el('div', 'note', '选择跟随机器人默认的项目，开新话题时使用这里的模型和推理强度。'));
+    var backends = (catalog && catalog.entries || []).filter(function (entry) {
+      return entry.depState === 'installed';
+    });
+    if (!backends.length) section.appendChild(el('div', 'note', catalog ? '当前没有已安装的后端。' : '正在加载后端…'));
+    backends.forEach(function (entry) {
+      var preference = b.projectModelDefaults && b.projectModelDefaults[entry.id];
+      var row = el('div', 'statline');
+      row.appendChild(el('span', 'tag blue', entry.displayName));
+      row.appendChild(el('span', 'note', configuredModelSummary(preference)));
+      var edit = el('button', 'btn', '设置默认模型');
+      edit.disabled = !b.running;
+      edit.onclick = function () { openBotProjectModelEditor(section, b, entry, preference); };
+      row.appendChild(edit);
+      section.appendChild(row);
+    });
+    if (botModelEditor && botModelEditor.botId === b.appId) section.appendChild(botModelEditor.form);
+    root.appendChild(section);
+  }
+
+  function openBotProjectModelEditor(section, b, entry, preference) {
+    if (botModelEditor) botModelEditor.form.remove();
+    var form = el('form', 'project-editor');
+    form.appendChild(el('div', 'note', '设置 ' + entry.displayName + ' 的默认模型'));
+    var controls = el('div', 'opt-row');
+    var save = el('button', 'btn primary', '保存机器人默认模型');
+    save.type = 'submit';
+    var cancel = el('button', 'btn', '取消');
+    cancel.type = 'button';
+    cancel.onclick = function () {
+      if (botModelEditor && botModelEditor.form === form) botModelEditor = null;
+      form.remove();
+    };
+    controls.appendChild(save);
+    controls.appendChild(cancel);
+    form.appendChild(controls);
+    section.appendChild(form);
+    botModelEditor = { botId: b.appId, form: form };
+    var models = fetch('/api/backends/' + encodeURIComponent(entry.id) + '/models').then(function (response) {
+      return response.json().then(function (data) {
+        if (!response.ok) throw new Error(data.message || '加载模型失败');
+        return data;
+      });
+    });
+    var getValue = mountDefaultModelFields({ form: form, controls: controls, save: save }, models, preference, '后端自带默认模型');
+    form.onsubmit = function (event) {
+      event.preventDefault();
+      if (save.disabled) return;
+      save.disabled = true;
+      var body = getValue();
+      body.backend = entry.id;
+      postWrite('/api/bots/' + encodeURIComponent(b.appId) + '/project-model-default', body, function () {
+        if (botModelEditor && botModelEditor.form === form) botModelEditor = null;
+      }).then(function () { save.disabled = false; });
+    };
   }
 
   function renderProjectAllowlist(section, p) {
@@ -2687,7 +2773,7 @@ ${UI_PURE_JS}
     d.appendChild(el('hr', 'hr'));
 
     d.appendChild(el('div', null, '🤖 默认模型 / 推理强度'));
-    d.appendChild(el('div', 'note', projectModelSummary(p) + ' · 新话题生效'));
+    d.appendChild(el('div', 'note', projectModelSummary(p, botOf(drawerProject.botId).projectModelDefaults) + ' · 新话题生效'));
     if (drawerEditing === 'model-default') renderProjectModels(d, p);
     else {
       var modelButton = el('button', 'btn', '设置默认模型');

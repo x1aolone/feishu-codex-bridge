@@ -9,6 +9,7 @@ import {
   type AppConfig,
   type AppPreferences,
   type CompletionReminderMode,
+  type ProjectModelDefault,
   type ResolvedCompletionReminderConfig,
 } from '../config/schema';
 import { saveConfig } from '../config/store';
@@ -50,7 +51,8 @@ export type AdminWriteOp =
     }
   | { kind: 'setNoMention'; project: ProjectRef; on: boolean }
   | { kind: 'setAutoCompact'; project: ProjectRef; on: boolean }
-  | { kind: 'setModelDefault'; project: ProjectRef; model: string; effort?: ReasoningEffort }
+  | { kind: 'setModelDefault'; project: ProjectRef; model: string | null; effort?: ReasoningEffort }
+  | { kind: 'setBotProjectModelDefault'; backend: string; model: string | null; effort?: ReasoningEffort }
   | { kind: 'setAllowedUser'; project: ProjectRef; openId: string; allowed: boolean }
   | { kind: 'renameProject'; project: ProjectRef; name: string }
   | {
@@ -304,23 +306,63 @@ export async function performSetAutoCompact(opts: {
  * @param opts 项目标识、模型、推理强度和后端解析器。 */
 export async function performSetModelDefault(opts: {
   projectName: ProjectRef;
-  model: string;
+  model: string | null;
   effort?: ReasoningEffort;
   backendFor: (id?: string) => AgentBackend;
 }): Promise<AdminWriteOutcome> {
   const p = await getProjectByRef(opts.projectName);
   if (!p) return projectNotFound(opts.projectName);
-  const models = await opts.backendFor(p.backend).listModels().catch(() => undefined);
-  if (!models) return { ok: false, reason: '无法读取项目后端的模型列表，请稍后再试。' };
-  const model = models.find((item) => item.id === opts.model && !item.hidden);
-  if (!model) return { ok: false, reason: '所选模型无效或已下架，未保存。' };
-  const supported = model.supportedEfforts ?? [];
-  const effort = opts.effort && supported.includes(opts.effort) ? opts.effort : supported.length ? model.defaultEffort : undefined;
+  const selected = opts.model === null
+    ? { ok: true as const, value: undefined }
+    : await validateProjectModelDefault(opts.backendFor(p.backend), opts.model, opts.effort);
+  if (!selected.ok) return selected;
   const project = await updateProject(registeredRef(p), (current) => {
-    if (!effort) delete current.defaultEffort;
-    return { defaultModel: model.id, defaultEffort: effort };
+    if (!selected.value) delete current.defaultModel;
+    if (!selected.value?.effort) delete current.defaultEffort;
+    return { defaultModel: selected.value?.model, defaultEffort: selected.value?.effort };
   });
   return project ? { ok: true, project } : projectNotFound(opts.projectName);
+}
+
+/**
+ * 用后端当前可见模型校验默认值，并收窄推理强度。
+ * @param backend 项目所用的后端。
+ * @param model 提交的模型 ID。
+ * @param effort 提交的推理强度。
+ */
+async function validateProjectModelDefault(backend: AgentBackend, model: string, effort?: ReasoningEffort):
+  Promise<{ ok: true; value: ProjectModelDefault } | { ok: false; reason: string }> {
+  const models = await backend.listModels().catch(() => undefined);
+  if (!models) return { ok: false, reason: '无法读取后端模型列表，请稍后再试。' };
+  const selected = models.find((item) => item.id === model && !item.hidden);
+  if (!selected) return { ok: false, reason: '所选模型无效或已下架，未保存。' };
+  const supported = selected.supportedEfforts ?? [];
+  const selectedEffort = effort && supported.includes(effort) ? effort : supported.length ? selected.defaultEffort : undefined;
+  return { ok: true, value: { model: selected.id, effort: selectedEffort } };
+}
+
+/**
+ * 保存机器人的项目默认模型，并让新话题直接读取更新后的配置。
+ * @param op 后端、模型和推理强度；模型为 null 时恢复后端默认。
+ * @param deps 机器人进程的后端解析器和配置写入队列。
+ */
+async function performSetBotProjectModelDefault(
+  op: Extract<AdminWriteOp, { kind: 'setBotProjectModelDefault' }>,
+  deps: AdminWriteExecutorDeps,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (!deps.writePreferences) return { ok: false, reason: '机器人运行配置不可用，无法更新默认模型。' };
+  if (!backendIds().includes(op.backend)) return { ok: false, reason: '未知的项目后端。' };
+  const selected = op.model === null
+    ? { ok: true as const, value: undefined }
+    : await validateProjectModelDefault(deps.backendFor(op.backend), op.model, op.effort);
+  if (!selected.ok) return selected;
+  await deps.writePreferences((preferences) => {
+    const defaults = { ...preferences.projectModelDefaults };
+    if (selected.value) defaults[op.backend] = selected.value;
+    else delete defaults[op.backend];
+    preferences.projectModelDefaults = defaults;
+  });
+  return { ok: true };
 }
 
 /**
@@ -441,6 +483,8 @@ export async function runAdminWriteOp(
       });
     case 'setModelDefault':
       return performSetModelDefault({ projectName: op.project, model: op.model, effort: op.effort, backendFor: deps.backendFor });
+    case 'setBotProjectModelDefault':
+      return performSetBotProjectModelDefault(op, deps);
     case 'setAllowedUser':
       return performSetAllowedUser(op);
     case 'renameProject':

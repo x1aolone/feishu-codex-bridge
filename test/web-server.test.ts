@@ -65,8 +65,10 @@ function stubService(): AdminService {
       throw new NotWiredYetError('🗜️ 自动压缩开关');
     },
     async listProjectModels() { return []; },
+    async listBackendModels() { return []; },
     async listProjectMembers() { return []; },
     async setModelDefault() { throw new NotWiredYetError('设置默认模型'); },
+    async setBotProjectModelDefault() { throw new NotWiredYetError('设置机器人默认模型'); },
     async setAllowedUser() { throw new NotWiredYetError('修改响应白名单'); },
     async renameProject() { throw new NotWiredYetError('修改项目名'); },
     async setCompletionReminder() {

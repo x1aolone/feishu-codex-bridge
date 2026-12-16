@@ -118,6 +118,8 @@ export interface AppPreferences {
   pendingPolicy?: PendingPolicy;
   /** 普通群任务的结束提醒；默认只在失败或假死超时时发送。 */
   completionReminder?: CompletionReminderConfig;
+  /** 该机器人名下项目可继承的默认模型，按后端 ID 保存。 */
+  projectModelDefaults?: Partial<Record<string, ProjectModelDefault>>;
   /** groups require @bot to respond. Default true. */
   requireMentionInGroup?: boolean;
   /** access control — see AppAccess. */
@@ -135,6 +137,15 @@ export interface AppPreferences {
    * 缺省/未命中的后端不调模型，直接截断清洗后的首句。 */
   sessionTitles?: SessionTitlesConfig;
 }
+
+/** 项目新话题使用的模型和可选推理强度。 */
+export interface ProjectModelDefault {
+  model: string;
+  effort?: ReasoningEffort;
+}
+
+/** 飞书项目模型选择器的「跟随机器人默认」选项。 */
+export const INHERIT_PROJECT_MODEL = '__bridge_inherit_model__';
 
 /** 开启 AI 的完整配置；不允许只填 model 或只填 effort。 */
 export interface SessionTitleAiConfig {
